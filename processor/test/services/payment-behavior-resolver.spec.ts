@@ -1,9 +1,10 @@
-import { describe, expect, test } from '@jest/globals';
-import { Cart } from '@commercetools/connect-payments-sdk';
+import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
+import { Cart, ErrorInvalidOperation } from '@commercetools/connect-payments-sdk';
 import {
   extractCountry,
   extractDiscriminator,
   extractTrustedDiscriminator,
+  resolveCartBehavior,
   resolvePaymentBehavior,
   resolveTrustedPaymentBehavior,
   PaymentBehaviorConfig,
@@ -15,6 +16,12 @@ import {
   mockGetCartWithStoreKey,
   mockGetCartResult,
 } from '../utils/mock-cart-data';
+import * as Config from '../../src/config/config';
+import * as ConfigurationStore from '../../src/services/credentials/configuration-store';
+import * as Logger from '../../src/libs/logger/index';
+import { snapshotOf } from '../utils/mock-credentials-data';
+
+jest.mock('../../src/libs/logger');
 
 describe('payment-behavior-resolver', () => {
   describe('extractCountry', () => {
@@ -199,6 +206,188 @@ describe('payment-behavior-resolver', () => {
     test('undefined when the rules map is absent or empty', () => {
       expect(resolveTrustedPaymentBehavior(undefined, mockGetCartWithCountry('DE'))).toBeUndefined();
       expect(resolveTrustedPaymentBehavior({}, mockGetCartWithCountry('DE'))).toBeUndefined();
+    });
+  });
+
+  // SB3-208 (ADR-029): one home for the rules per mode. Switch off: STRIPE_PAYMENT_BEHAVIOR_RULES, resolved as
+  // before. Switch on: the rules document only, store then country, first match wins, no merge between the two.
+  describe('resolveCartBehavior', () => {
+    let loadConfiguration: jest.SpiedFunction<typeof ConfigurationStore.loadConfiguration>;
+
+    const configure = (multiAccountEnabled: boolean, stripePaymentBehaviorRules?: PaymentBehaviorConfig) =>
+      jest
+        .spyOn(Config, 'getConfig')
+        .mockReturnValue({ ...Config.config, multiAccountEnabled, stripePaymentBehaviorRules } as ReturnType<
+          typeof Config.getConfig
+        >);
+    const withRules = (rules: { stores?: PaymentBehaviorConfig; countries?: PaymentBehaviorConfig }) =>
+      loadConfiguration.mockResolvedValue(snapshotOf({ rules: { stores: {}, countries: {}, ...rules } }));
+    const inStore = (cart: Cart, key: string): Cart => ({ ...cart, store: { typeId: 'store', key } }) as Cart;
+
+    beforeEach(() => {
+      jest.resetAllMocks();
+      loadConfiguration = jest.spyOn(ConfigurationStore, 'loadConfiguration').mockResolvedValue(snapshotOf());
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    describe('switch off: STRIPE_PAYMENT_BEHAVIOR_RULES, exactly as before', () => {
+      const rules: PaymentBehaviorConfig = { DE: { captureMethod: 'manual' }, 'store-mx': { flowType: 'pi_first' } };
+
+      test('the same rules and the same keys as resolvePaymentBehavior and resolveTrustedPaymentBehavior', async () => {
+        configure(false, rules);
+
+        await expect(resolveCartBehavior(mockGetCartWithCountry('DE'))).resolves.toEqual({
+          bounded: { rule: { captureMethod: 'manual' }, key: 'DE' },
+          trusted: { rule: { captureMethod: 'manual' }, key: 'DE' },
+        });
+        await expect(resolveCartBehavior(mockGetCartWithStoreKey('store-mx'))).resolves.toEqual({
+          bounded: { rule: { flowType: 'pi_first' }, key: 'store-mx' },
+          trusted: { rule: { flowType: 'pi_first' }, key: 'store-mx' },
+        });
+        expect(loadConfiguration).not.toHaveBeenCalled();
+      });
+
+      test('a billing-country-only cart: the bounded half matches, the trusted half does not (KI-046)', async () => {
+        configure(false, rules);
+
+        const behavior = await resolveCartBehavior(mockGetCartWithBillingCountryOnly('DE'));
+
+        expect(behavior.bounded).toEqual({ rule: { captureMethod: 'manual' }, key: 'DE' });
+        expect(behavior.trusted).toBeUndefined();
+      });
+
+      test('no rules configured: no match, and the configuration store is never read', async () => {
+        configure(false, undefined);
+
+        const behavior = await resolveCartBehavior(mockGetCartWithCountry('DE'));
+
+        expect(behavior.bounded).toBeUndefined();
+        expect(behavior.trusted).toBeUndefined();
+        expect(loadConfiguration).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('switch on: the rules document, store then country, first match wins', () => {
+      beforeEach(() => {
+        configure(true, undefined);
+      });
+
+      test('a store rule wins over a country rule', async () => {
+        withRules({
+          stores: { 'store-de': { captureMethod: 'manual' } },
+          countries: { DE: { captureMethod: 'automatic' } },
+        });
+
+        const behavior = await resolveCartBehavior(inStore(mockGetCartWithCountry('DE'), 'store-de'));
+
+        expect(behavior.bounded).toEqual({ rule: { captureMethod: 'manual' }, key: 'stores["store-de"]' });
+        expect(behavior.trusted).toEqual({ rule: { captureMethod: 'manual' }, key: 'stores["store-de"]' });
+      });
+
+      test('a country rule applies when the store has none', async () => {
+        withRules({
+          stores: { 'store-fr': { captureMethod: 'manual' } },
+          countries: { DE: { flowType: 'pi_first' } },
+        });
+
+        const behavior = await resolveCartBehavior(inStore(mockGetCartWithCountry('DE'), 'store-de'));
+
+        expect(behavior.bounded).toEqual({ rule: { flowType: 'pi_first' }, key: 'countries["DE"]' });
+        expect(behavior.trusted).toEqual({ rule: { flowType: 'pi_first' }, key: 'countries["DE"]' });
+      });
+
+      test('no match: both halves undefined, so every field takes its environment default', async () => {
+        withRules({
+          stores: { 'store-fr': { captureMethod: 'manual' } },
+          countries: { MX: { captureMethod: 'manual' } },
+        });
+
+        const behavior = await resolveCartBehavior(inStore(mockGetCartWithCountry('DE'), 'store-de'));
+
+        expect(behavior.bounded).toBeUndefined();
+        expect(behavior.trusted).toBeUndefined();
+      });
+
+      test('first match wins with no merge: a field the store rule leaves out is not taken from the country rule', async () => {
+        withRules({
+          stores: { 'store-de': { captureMethod: 'manual' } },
+          countries: { DE: { flowType: 'pi_first' } },
+        });
+
+        const behavior = await resolveCartBehavior(inStore(mockGetCartWithCountry('DE'), 'store-de'));
+
+        expect(behavior.trusted?.rule).toEqual({ captureMethod: 'manual' });
+        expect(behavior.trusted?.rule.flowType).toBeUndefined();
+      });
+
+      test('trust split: a billing country selects the bounded half only, never the trusted one (KI-046, KI-048)', async () => {
+        withRules({ countries: { DE: { captureMethod: 'manual', flowType: 'pi_first' } } });
+
+        const behavior = await resolveCartBehavior(mockGetCartWithBillingCountryOnly('DE'));
+
+        expect(behavior.bounded).toEqual({
+          rule: { captureMethod: 'manual', flowType: 'pi_first' },
+          key: 'countries["DE"]',
+        });
+        expect(behavior.trusted).toBeUndefined();
+      });
+
+      test('a store key equal to a country code matches only its own namespace', async () => {
+        withRules({
+          stores: { DE: { captureMethod: 'manual' } },
+          countries: { 'store-mx': { captureMethod: 'manual' } },
+        });
+
+        const byCountry = await resolveCartBehavior(inStore(mockGetCartWithCountry('DE'), 'store-fr'));
+        const byStore = await resolveCartBehavior(mockGetCartWithStoreKey('store-mx'));
+
+        expect(byCountry).toEqual({ bounded: undefined, trusted: undefined });
+        expect(byStore).toEqual({ bounded: undefined, trusted: undefined });
+      });
+
+      test('a store named constructor matches nothing', async () => {
+        withRules({});
+
+        const behavior = await resolveCartBehavior(mockGetCartWithStoreKey('constructor'));
+
+        expect(behavior.bounded).toBeUndefined();
+        expect(behavior.trusted).toBeUndefined();
+      });
+
+      test('STRIPE_PAYMENT_BEHAVIOR_RULES is never consulted', async () => {
+        configure(true, { DE: { captureMethod: 'manual' } });
+        withRules({});
+
+        const behavior = await resolveCartBehavior(mockGetCartWithCountry('DE'));
+
+        expect(behavior.bounded).toBeUndefined();
+        expect(behavior.trusted).toBeUndefined();
+      });
+
+      test.each([
+        ['false', false],
+        ['absent', undefined],
+      ])(
+        'rules not in force (%s): refused with [STRIPE_RULES_UNAVAILABLE], naming only the cart and the store',
+        async (_, rulesInForce) => {
+          loadConfiguration.mockResolvedValue({
+            ...snapshotOf({ rules: { stores: {}, countries: { DE: { captureMethod: 'manual' } } } }),
+            refuseAll: 'no valid rules document',
+            rulesInForce,
+          });
+          const cart = inStore(mockGetCartWithCountry('DE'), 'store-de');
+
+          await expect(resolveCartBehavior(cart)).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+          const lines = (Logger.log.error as jest.Mock).mock.calls.filter(([message]) =>
+            String(message).includes('[STRIPE_RULES_UNAVAILABLE]'),
+          );
+          expect(lines).toEqual([[expect.any(String), { ctCartId: cart.id, storeKey: 'store-de' }]]);
+        },
+      );
     });
   });
 });

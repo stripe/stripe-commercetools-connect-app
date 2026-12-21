@@ -12,6 +12,7 @@ import { ShippingMethod } from '@commercetools/platform-sdk/dist/declarations/sr
 import { StripeShippingServiceOptions } from './types/stripe-shipping.type';
 import { log } from '../libs/logger';
 import { getLocalizedString, redactError } from '../utils';
+import { toStripeAmount, toStripeAmountsSummingTo } from '../stripe-amount';
 import { _BaseAddress } from '@commercetools/platform-sdk/dist/declarations/src/generated/models/common';
 import {
   ShippingMethodsRequestSchemaDTO,
@@ -62,7 +63,10 @@ export class StripeShippingService {
         return {
           id: shippingMethod.id,
           displayName: shippingMethod.name,
-          amount: shippingRate?.price?.centAmount ?? 0,
+          // Express Checkout reads these amounts, so in Stripe units (SB3-285).
+          amount: shippingRate?.price
+            ? toStripeAmount(shippingRate.price.centAmount, shippingRate.price.currencyCode)
+            : 0,
         };
       });
       if (updatedCart && updatedCart.shippingInfo && updatedCart.shippingInfo?.shippingMethod) {
@@ -229,7 +233,16 @@ export class StripeShippingService {
         lineItems.push({ name: 'Discount', amount: -cartDiscount });
       }
 
-      return lineItems;
+      // Built in commercetools units above; Express Checkout reads them, so they leave in Stripe units (SB3-285). The
+      // enabler sets the wallet total to their sum, which must equal the PaymentIntent: one conversion of the charged
+      // total. Where conversion rounds (MGA), the remainder goes on the first line (ADR-031 §2).
+      const chargedTotal = ctCart.taxedPrice?.totalGross ?? ctCart.totalPrice;
+      const amounts = toStripeAmountsSummingTo(
+        lineItems.map((item) => item.amount),
+        ctCart.totalPrice.currencyCode,
+        chargedTotal.centAmount,
+      );
+      return lineItems.map((item, index) => ({ ...item, amount: amounts[index] }));
     } catch (error) {
       log.error(`Error getting cart line items: ${error}`);
       return [];

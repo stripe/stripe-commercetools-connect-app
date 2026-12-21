@@ -4,7 +4,7 @@ Invariants enforced by the one-time synchronous confirmation endpoint (`POST /co
 
 ## Rule 1: The real PaymentIntent status governs the CT transaction
 
-**What:** The gate must retrieve the PaymentIntent from Stripe and only write a CT transaction when its status is in `['succeeded', 'requires_capture', 'processing']`. A `processing` PI writes `Authorization/Pending` (never `Success`); `succeeded`/`requires_capture` write `Authorization/Success`.
+**What:** The gate must retrieve the PaymentIntent from Stripe and only write a CT transaction when its status is in `['succeeded', 'requires_capture', 'processing']`. A `processing` PI writes `Authorization/Pending` (never `Success`); `succeeded`/`requires_capture` write `Authorization/Success`. `requires_capture` counts only when the PaymentIntent's own `capture_method` is `manual`. Otherwise the gate refuses (400 rejected) before the amount check, the freeze and any write.
 **Invariant:** A CT `Authorization/Success` is never written for a PaymentIntent whose real status is `processing`.
 **Implementation:** `processor/src/services/stripe-payment.service.ts` — `updatePaymentIntentStripeSuccessful`.
 
@@ -12,9 +12,9 @@ Invariants enforced by the one-time synchronous confirmation endpoint (`POST /co
 
 ## Rule 2: The provider is the source of truth for amount and currency
 
-**What:** The gate validates the PI `amount`/`currency` against the cart's **current** total — `expectedCentAmount = (ctCart.taxedPrice?.totalGross ?? ctCart.totalPrice).centAmount`, currency compared case-insensitively — and rejects on mismatch. It does **not** compare against `ctPayment.amountPlanned`; `amountPlanned` is used only as the amount written on the resulting CT transaction. Rule 5 applies the same live-total comparison on the async webhook path.
-**Invariant:** A CT transaction is written only when `PI.amount === (taxedPrice?.totalGross ?? totalPrice).centAmount` and the currencies match.
-**Implementation:** `processor/src/services/stripe-payment.service.ts` — `updatePaymentIntentStripeSuccessful` (lines 1021-1034: `currentCartTotal` / `expectedCentAmount` comparison before `updatePayment`).
+**What:** The gate validates the PI `amount`/`currency` against the cart's **current** total — `expectedCentAmount = toStripeAmount((ctCart.taxedPrice?.totalGross ?? ctCart.totalPrice).centAmount, currency)`, in Stripe units (ISK/UGX ×100, MGA ÷100, every other currency unchanged), currency compared case-insensitively — and rejects on mismatch. It does **not** compare against `ctPayment.amountPlanned`; `amountPlanned` is used only as the amount written on the resulting CT transaction. Rule 5 applies the same live-total comparison on the async webhook path.
+**Invariant:** A CT transaction is written only when `PI.amount === toStripeAmount((taxedPrice?.totalGross ?? totalPrice).centAmount, currency)` and the currencies match. The comparison is in Stripe units: ISK and UGX are whole units in commercetools and two-decimal in Stripe. MGA diverges the other way and is divided by 100; for every other currency the two are equal.
+**Implementation:** `processor/src/services/stripe-payment.service.ts` — `updatePaymentIntentStripeSuccessful` (`currentCartTotal` / `expectedCentAmount` comparison before `updatePayment`).
 
 ---
 
@@ -28,16 +28,16 @@ Invariants enforced by the one-time synchronous confirmation endpoint (`POST /co
 
 ## Rule 4: Fail-closed on `retrieve()` failure
 
-**What:** If `stripeApi().paymentIntents.retrieve()` fails or times out, the gate throws; the route responds `400 REJECTED`. No CT transaction is written.
+**What:** If `paymentIntents.retrieve()` fails or times out, the gate throws; the route responds `400 REJECTED`. No CT transaction is written.
 **Invariant:** No CT write occurs when the PaymentIntent status could not be retrieved.
-**Implementation:** `processor/src/services/stripe-payment.service.ts` — the `retrieve()` try/catch rethrows.
+**Implementation:** `processor/src/services/stripe-payment.service.ts` — `retrieveForConfirmation`: the try/catch around the retrieve throws `Invalid PaymentIntent: could not retrieve from Stripe`. The cart binding's refusals in `confirmationTarget` come before any Stripe call and also write nothing.
 
 ---
 
 ## Rule 5: The async order-creation webhook re-validates amount before creating the order
 
-**What:** `handlePaymentIntentSucceededFlow` (the `payment_intent.succeeded` webhook path) must not create the CT order unless the paid amount matches the cart's **current** total: `PI.amount === (taxedPrice?.totalGross ?? totalPrice).centAmount`, `PI.amount_received === PI.amount`, and currencies match (case-insensitive). It also skips cleanly when the cart is already `Ordered` (idempotency).
-**Invariant:** No CT order is created on `payment_intent.succeeded` when `PI.amount`/`amount_received`/currency diverge from the current cart total.
+**What:** `handlePaymentIntentSucceededFlow` (the `payment_intent.succeeded` webhook path) must not create the CT order unless the paid amount matches the cart's **current** total in Stripe units: `PI.amount === toStripeAmount((taxedPrice?.totalGross ?? totalPrice).centAmount, currency)`, `PI.amount_received === PI.amount`, and currencies match (case-insensitive). It also skips cleanly when the cart is already `Ordered` (idempotency).
+**Invariant:** No CT order is created on `payment_intent.succeeded` when `PI.amount`/`amount_received`/currency diverge from the current cart total, compared in Stripe units (`paidAmountMatchesTotal` converts the cart side with `toStripeAmount`).
 **Implementation:** `processor/src/services/stripe-payment.service.ts` — `handlePaymentIntentSucceededFlow` (amount/currency guard + `cartState === 'Ordered'` guard before `createOrder`).
 
 ---
@@ -69,7 +69,7 @@ Every condition of this guard is read from Stripe-owned data — the invoice and
 
 Rule 5 enforces this on the one-time path, but it can never run for subscriptions: the webhook dispatcher deliberately drops subscription-invoice `payment_intent.succeeded` and `charge.*` events because `invoice.paid` is the single source of truth for subscription money.
 
-**Invariant:** No CT order is created from a subscription invoice when, in the guarded configuration, `invoice.total` differs from `cart.totalPrice.centAmount` beyond the tolerance (1 minor unit on a discounted invoice, 0 otherwise) or the currencies differ.
+**Invariant:** No CT order is created from a subscription invoice when, in the guarded configuration, `invoice.total` differs from the cart total as Stripe bills it (`stripeInvoiceTotalFor(cart)`: `toStripeAmount(cart.totalPrice.centAmount, currency)`, plus, for MGA, the rounding each Price carried line by line, and with an invoice-wide percentage code that subtotal minus its percentage rounded half-up, an expectation never below the commercetools total) beyond the tolerance (1 commercetools minor unit on a discounted invoice, 0 otherwise, scaled to Stripe units with the amount — for MGA that is one whole ariary, so a discounted MGA invoice up to one ariary under or over the expectation is admitted) or the currencies differ. The comparison is in Stripe units, which matters only for ISK, UGX and MGA.
 
 **Implementation:** `processor/src/services/stripe-subscription.service.ts` — `createSubscriptionOrderFromCart` (amount guard + `expectedVersion` pin) and `isFirstCycleAmountGuardApplicable` (scope). The comparison itself is `paidAmountMatchesTotal` in `processor/src/utils.ts`, shared with Rule 5's `paidAmountMatchesCart`.
 
@@ -77,7 +77,7 @@ Rule 5 enforces this on the one-time path, but it can never run for subscription
 
 ## Rule 7: The cart an order is minted from must be the cart the subscription was priced from
 
-**What:** At `subscriptions.create`, the cart's `totalPrice` and currency are sealed onto the Stripe Subscription's metadata (`ct_cart_total_amount`, `ct_cart_total_currency`). At `invoice.paid`, the cart is compared against that seal inside `createSubscriptionOrderFromCart`, before the cart-address write and before the order (the `cartDriftedFromPricedTotal` check, ahead of `updateCartAddress`) — but after `processSubscriptionEventPaid` has already written the invoice's payment transactions to the CT payment (then the call to `createSubscriptionOrderFromCart`). If it no longer matches, no order is created.
+**What:** At `subscriptions.create`, the cart's `totalPrice` and currency are sealed onto the Stripe Subscription's metadata (`ct_cart_total_amount`, `ct_cart_total_currency`). At `invoice.paid`, the cart is compared against that seal inside `createSubscriptionOrderFromCart`, before the cart-address write and before the order (the `cartDriftedFromPricedTotal` check, ahead of `updateCartAddress`). If it no longer matches, no order is created.
 
 **Unlike Rule 6, this has no exemptions.**
 

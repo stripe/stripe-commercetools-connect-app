@@ -26,7 +26,8 @@ This repository provides a commercetools [connect](https://docs.commercetools.co
 - **Attribute Name Standardization**: All subscription-related product type attributes now use the `stripeConnector_` prefix for better organization and consistency. The system automatically handles the transformation between prefixed attribute names and internal field names. [Learn more](./docs/attribute-name-standardization.md).
 - **Enhanced Subscription Management**: Comprehensive subscription update capabilities including product variant switching, price updates, and configuration changes. The new `updateSubscription` method provides seamless subscription management while maintaining data consistency. [Learn more](./docs/subscription-price-synchronization.md).
 - **Enhanced Payment Intent Error Handling**: Improved error management for payment intent statuses including `requires_action` and `payment_failed` with structured error objects for better debugging.
-- **Multiple Refunds and Multicapture Support (Opt-in)**: Advanced payment processing capabilities including multiple partial captures and accurate refund tracking using Stripe API integration. This feature is **disabled by default** and must be explicitly enabled via `STRIPE_ENABLE_MULTI_OPERATIONS=true`. Requires multicapture enabled in your Stripe account and manual capture mode. [Learn more](./docs/multiple-refunds-multicapture.md).
+- **Multiple Stripe Accounts (Opt-in)**: One deployment charges each commercetools store in its own Stripe account — standalone accounts, connected accounts of a Stripe Connect platform, or both. Setup, security, operations and troubleshooting are all in [`docs/multi-account/`](./docs/multi-account/README.md).
+- **Multicapture Support (Opt-in)**: Multiple partial captures on the same payment. **Disabled by default**, enabled via `STRIPE_ENABLE_MULTI_OPERATIONS=true`; requires multicapture enabled in your Stripe account and manual capture mode. **Refunds, one or several, do not depend on this setting**: each is recorded from the `refund.*` events with its own id, amount and state. [Learn more](./docs/multiple-refunds-multicapture.md).
 - **Frontend Configuration Override**: The Enabler supports `stripeConfig` option that allows frontend to override backend configuration for Stripe Elements (appearance, layout, billing address) and PaymentIntent (payment method options). This enables per-implementation customization without backend changes. [See Details](./README.md#creating-components-for-payment-elements-or-express-checkout)
 - Provides a subscription management API via the commercetools connector, enabling Stripe subscription operations directly through commercetools API endpoints.
 - Customers can update their shipping and billing addresses directly within the Stripe Express Checkout. When an address is changed, the connector automatically fetches the latest shipping rates from commercetools and updates the cart to reflect the new information. [See Details](README.md#sequence-diagrams-for-the-payment-connector)
@@ -140,35 +141,34 @@ Each diagram details the interactions and steps involved in processing the respe
 
 ### Subscription Webhook Payment De-duplication and First-Cycle Order Fixes (Latest)
 
-Subscription payment and order handling was corrected so that each recurring cycle produces exactly one commercetools payment/order, and the first cycle creates its order reliably.
+Subscription payment and order handling was corrected.
 
 - **`invoice.paid` is the single source of truth for subscription payments.** Stripe also emits `charge.succeeded` / `payment_intent.succeeded` for the same subscription invoice, but the webhook route now ignores those via `isFromSubscriptionInvoice()` to prevent duplicate CT payments/orders. `processSubscriptionEventCharged` is deprecated and no longer wired.
 - **Transactions are keyed by the Stripe invoice id (`in_…`)** rather than the PaymentIntent id, and recurring mixed-cart order composition was fixed.
 - **First-cycle order is created from the frozen cart**, and **first-cycle payment failure** is handled correctly.
 - **Product sale prices are honored**: subscription line items charge `price.discounted ?? price.value`, not the list price.
 
-### Multiple Refunds and Multicapture Implementation - OPT-IN FEATURE
+### Multicapture Implementation - OPT-IN FEATURE
 
-The payment processing system has been significantly enhanced with advanced multicapture and refund capabilities. **These features are opt-in and disabled by default** to ensure backward compatibility.
+The payment processing system has been enhanced with multicapture capabilities. **Multicapture is opt-in and disabled by default** to ensure backward compatibility. Refunds are not part of this switch: every refund, one or several, is recorded from the `refund.created` / `refund.updated` / `refund.failed` events whatever `STRIPE_ENABLE_MULTI_OPERATIONS` says (see *Webhooks*).
 
 #### ⚙️ Configuration Required
 - **Environment Variable**: `STRIPE_ENABLE_MULTI_OPERATIONS=true` (default: `false`)
 - **Prerequisites**:
   - Multicapture must be enabled in your Stripe account
   - Set `STRIPE_CAPTURE_METHOD=manual`
-  - Webhook endpoint must include `charge.updated` and `charge.refunded` events. `charge.refunded` is registered by post-deploy; add `charge.updated` to the endpoint by hand in the Stripe Dashboard
+  - Webhook endpoint must include `charge.updated`. Post-deploy does not register it — add it to the endpoint by hand in the Stripe Dashboard
 - **Default Behavior**: When disabled, webhook events are gracefully skipped with logging
 - **Backward Compatible**: Existing merchants experience no disruption
 
 #### 🚀 New Features (When Enabled)
 - **Multicapture Support**: Enhanced payment capture functionality to support multiple partial captures on the same payment intent
-- **Advanced Refund Processing**: New refund handling that fetches accurate refund details directly from Stripe API
 - **Incremental Capture Tracking**: Sophisticated tracking of incremental captured amounts using Stripe's previous attributes
-- **Conditional Webhook Routing**: Dedicated event handlers for `charge.updated` and `charge.refunded` events that only process when feature is enabled
+- **Conditional Webhook Routing**: A dedicated event handler for `charge.updated` that only processes when the feature is enabled
 - **Balance Transaction Tracking**: Improved PSP reference tracking using Stripe balance transaction IDs
 
 #### 🔧 Technical Improvements
-- **API-Based Refund Details**: Refund processing now fetches actual refund amounts and IDs from Stripe API for precise transaction records
+- **API-Based Refund Details** (superseded): refunds are now recorded from the `refund.*` events, each with its own id and amount, whatever this setting
 - **Partial Capture Detection**: Automatic detection of partial captures with proper `final_capture` handling
 - **Simplified Payment Updates**: Removed manual commercetools payment updates in favor of webhook-based processing
 - **Enhanced Error Handling**: Comprehensive validation and error management for multicapture scenarios
@@ -263,8 +263,8 @@ The following webhooks are registered by the post-deploy script (`processor/src/
 
 **Refunds**
 
-- **charge.refunded**: Creates payment transactions Refund: Success and Chargeback: Success with accurate refund amounts fetched from Stripe API. **Note**: Only processed when `STRIPE_ENABLE_MULTI_OPERATIONS=true`; gracefully skipped when disabled.
-- **refund.updated** / **refund.failed**: `charge.refunded` fires when the Refund object is *created*, which on a delayed rail is not the same as succeeded — a bank-transfer refund is created `pending`. These two events write a correcting Refund: Failure when Stripe later rejects the refund.
+- **refund.created** / **refund.updated** / **refund.failed**: Each refund is one payment transaction Refund, keyed by the Stripe refund id (`re_…`), at that refund's own amount, with its state following the refund: Pending while it is on its way (bank transfer and ACH refunds can take days), Success when Stripe reports it succeeded, Failure when it fails or is canceled — or when the customer's bank returns it. Refunds issued in the Stripe Dashboard are recorded too. **Breaking in this version:** a refund no longer writes a Chargeback transaction, and refunds no longer depend on `STRIPE_ENABLE_MULTI_OPERATIONS`.
+- **charge.refunded**: Received and answered; writes nothing.
 
 **Bank transfer cash balance**
 
@@ -273,7 +273,7 @@ The following webhooks are registered by the post-deploy script (`processor/src/
 **Subscriptions**
 
 - **invoice.paid**: Single source of truth for subscription-cycle payments. If payment charge is pending, we update the payment transaction to Charge:Success. If charge is not pending, we update the payment transaction to Authorization:Success and create a payment transaction Charge:Success. Transactions are keyed by the Stripe invoice id (`in_…`). This is also what settles an ACH Charge: Pending written at confirm.
-- **invoice.payment_failed**: If payment charge is pending, we update the payment transaction to Charge:Failure. If charge is not pending, we update the payment transaction to Authorization:Failure and create a payment transaction Charge:Failure.
+- **invoice.payment_failed**: If payment charge is pending, we update the payment transaction to Charge:Failure. If charge is not pending, we update the payment transaction to Authorization:Failure and create a payment transaction Charge:Failure. A failure that arrives after the invoice was collected (Stripe delivers events late and out of order) records nothing when the invoice reads `paid` in Stripe.
 - **invoice.upcoming**: Handles upcoming invoice events for subscription payments, supporting the new subscription payment handling strategy.
 - **customer.subscription.deleted**: Terminal cancellation — unfreezes the subscription's cart, resolved from the subscription's `ct_payment_id` metadata. Idempotent, skips a cart that is not frozen, and changes no payment or order state (retrying with another method happens in Stripe). The cart stays frozen through the Smart Retry window; only this event releases it.
 
@@ -313,7 +313,7 @@ Before installing the connector, you must create a Stripe account and obtain the
 1. **STRIPE_SECRET_KEY**: Provided by Stripe. Secret and stored securely in your web or mobile app's server-side code (such as in an environment variable or credential management system) to call Stripe APIs.
 2. **STRIPE_CAPTURE_METHOD**: Configuration that enables the capture method selected by the user. The capture method controls when Stripe will capture the funds from the customer's account. Possible enum values:
    - `automatic`: Stripe automatically captures funds when the customer authorizes the Payment.
-   - `automatic_async`: (Default) Stripe asynchronously captures funds when the customer authorizes the Payment. Recommended over `capture_method=automatic` due to improved latency. Read the [integration guide](https://docs.stripe.com/elements/appearance-api) for more information.
+   - `automatic_async`: Stripe asynchronously captures funds when the customer authorizes the Payment. Recommended over `capture_method=automatic` due to improved latency. Read the [integration guide](https://docs.stripe.com/elements/appearance-api) for more information.
    - `manual`: Places a hold on the funds when the customer authorizes the Payment but doesn't capture the funds until later. (Not all payment methods support this.) **Required for multicapture support** - must be set to `manual` when `STRIPE_ENABLE_MULTI_OPERATIONS=true`.
 3. **STRIPE_APPEARANCE_PAYMENT_ELEMENT**: This configuration enables the theming for the payment element component. The value needs to be a valid stringified JSON. More information about the properties can be found [here](https://docs.stripe.com/elements/appearance-api).
 ```
@@ -351,6 +351,9 @@ Before installing the connector, you must create a Stripe account and obtain the
 20. **CTP_CLIENT_SECRET**: Client secret for commercetools (in secured configuration)
 21. **CTP_CLIENT_ID**: Client ID for commercetools with specific required scopes (in secured configuration)
 22. **STRIPE_API_VERSION**: Optional Stripe API version to use (default: `2025-12-15.clover`). Allows merchants to pin to specific Stripe API versions.
+23. **STRIPE_ACCEPTED_APPLICATION_KEYS**: Recommended. Comma-separated commercetools applicationKeys whose sessions this deployment serves (your storefront's). **Once set, a session's `applicationKey`, when it has one, must be listed here — even if its `processorUrl` is accepted; a session without one must carry a `processorUrl` this deployment accepts**. Any other session — another application's, or one with neither — gets `401` on all session routes, so create your sessions with `metadata.applicationKey` (see `processor/README.md`, *Session*). When not set, that check is off and post-deploy prints a warning.
+24. **STRIPE_ACCEPTED_PROCESSOR_URLS**: Optional. Comma-separated processor URLs accepted as a session's `processorUrl` besides this deployment's URL. Set it when you serve the processor behind your own domain and your sessions carry that domain as `processorUrl`; otherwise those sessions get `401`.
+25. **STRIPE_ACCEPTED_PAYMENT_INTERFACES**: Optional. Comma-separated `paymentInterface` names your sessions carry besides `stripe`. **A session whose `paymentInterface` is neither `stripe` nor listed here gets `401` on all session routes**; a session without one is served and its Payment gets `stripe`. A Payment counts as this connector's own only under `stripe` or a listed name. If your sessions carry a custom `paymentInterface`, add it here before upgrading.
 
 These commercetools-specific variables are essential for the connector to properly authenticate and communicate with the commercetools platform.
 
@@ -388,7 +391,7 @@ const enabler = new Enabler({
       collectBillingAddress?: 'auto' | 'never' | 'if_required'  // Overrides STRIPE_COLLECT_BILLING_ADDRESS
     },
     paymentIntent?: {
-      paymentMethodOptions?: Record<string, Record<string, unknown>>  // Payment method-specific options (e.g., PIX expiration)
+      paymentMethodOptions?: Record<string, Record<string, unknown>>  // Only pix.expires_after_seconds and boleto.expires_after_days (numbers) are applied; others are ignored
     }
   }
 });
@@ -400,10 +403,10 @@ The `stripeConfig` option allows you to override backend configuration from the 
 
 - **Customizing Appearance**: Override the backend appearance configuration for specific implementations
 - **Layout Customization**: Adjust the payment element layout (accordion, tabs) per use case
-- **Payment Method Options**: Configure payment method-specific options such as PIX expiration times or Boleto settings
+- **Payment Method Options**: Set the PIX and Boleto expiration (`pix.expires_after_seconds`, `boleto.expires_after_days`); any other option is ignored
 - **Billing Address Collection**: Control how billing addresses are collected per implementation
 
-**Note**: Payment method options can also be specified via the `POST /payments` endpoint by including `paymentMethodOptions` in the request body. The `stripeConfig.paymentIntent.paymentMethodOptions` takes precedence when both are provided. For detailed API documentation, see [Processor Documentation](./processor/README.md#create-payment-intent-from-stripe).
+**Note**: Payment method options can also be specified via the `POST /payments` endpoint by including `paymentMethodOptions` in the request body. Either way, the processor applies only `pix.expires_after_seconds` and `boleto.expires_after_days`, and never replaces its own defaults. For detailed API documentation, see [Processor Documentation](./processor/README.md#create-payment-intent-from-stripe).
 
 **Example with stripeConfig:**
 
@@ -462,10 +465,10 @@ By default all Express Checkout components are created with 'shippingAddressRequ
 
 ### Cart State Management
 
-The connector implements cart freezing to protect cart integrity during payment flows. Carts are automatically frozen after PaymentIntent or Subscription creation to prevent modifications during payment processing. During Express Checkout operations, frozen carts are temporarily unfrozen to allow shipping information updates, then automatically re-frozen to maintain protection.
+The connector implements cart freezing to protect cart integrity during payment flows. Carts are automatically frozen after Subscription creation to prevent modifications during payment processing. During Express Checkout operations, frozen carts are temporarily unfrozen to allow shipping information updates, then automatically re-frozen to maintain protection.
 
 **Key Behaviors:**
-- **After Payment/Subscription Creation**: Carts are frozen to prevent modifications (products, quantities, discounts, addresses, shipping)
+- **After Subscription Creation**: Carts are frozen to prevent modifications (products, quantities, discounts, addresses, shipping)
 - **During Express Checkout**: Frozen carts are temporarily unfrozen to allow Express Checkout to update shipping addresses and methods
 - **After Shipping Updates**: Carts are automatically re-frozen after Express Checkout shipping updates complete
 - **On Cancellation**: If Express Checkout is cancelled, the cart remains unfrozen to allow users to modify the cart
@@ -577,6 +580,12 @@ deployAs:
         - key: MERCHANT_RETURN_URL
           description: Merchant return URL
           required: true
+        - key: STRIPE_ACCEPTED_PROCESSOR_URLS
+          description: 'Optional. Comma-separated processor URLs accepted as a session processorUrl besides this deployment URL - set it when you serve the processor behind your own domain (example - https://payments.example.com). A session whose processorUrl is neither this deployment nor listed here gets 401; a session without processorUrl passes this URL check (it must then pass the STRIPE_ACCEPTED_APPLICATION_KEYS check when that key is set).'
+        - key: STRIPE_ACCEPTED_APPLICATION_KEYS
+          description: 'Recommended. Comma-separated commercetools applicationKeys whose sessions this deployment serves (your storefront applicationKey, example - my-storefront). When set, the applicationKey of a session, when it has one, must be listed here (even if its processorUrl is accepted); a session without one must carry a processorUrl this deployment accepts - any other session gets 401 on all session routes. When not set, that check is off - a session of another application that declares no processorUrl is served - and post-deploy prints a warning naming this key.'
+        - key: STRIPE_ACCEPTED_PAYMENT_INTERFACES
+          description: 'Optional. Comma-separated paymentInterface names your sessions carry besides stripe (example - stripe-eu). A session whose paymentInterface is neither stripe nor listed here gets 401 on all session routes; a session without one is served and its Payment gets stripe. A Payment counts as created by this connector only under stripe or a name listed here. Before upgrading, add every custom paymentInterface your sessions carry.'
         - key: STRIPE_COLLECT_BILLING_ADDRESS
           description: Stripe collect billing address information in Payment Element (example - 'auto' | 'never' | 'if_required').
           default: 'auto'
@@ -588,7 +597,10 @@ deployAs:
           description: Enable automatic price synchronization for subscriptions (true|false).
           default: false
         - key: STRIPE_ENABLE_MULTI_OPERATIONS
-          description: Enable multicapture and multirefund support (true|false). When enabled, allows multiple partial captures and multiple refunds on payments. IMPORTANT - Requires multicapture to be enabled in your Stripe account.
+          description: Enable multicapture support (true|false). When enabled, allows multiple partial captures on payments. Refunds, one or several, are recorded whatever this setting. IMPORTANT - Requires multicapture to be enabled in your Stripe account.
+          default: 'false'
+        - key: STRIPE_MULTI_ACCOUNT_ENABLED
+          description: 'Optional, default false. false keeps one Stripe account, configured by the STRIPE_* keys, exactly as before. true turns on multi-account mode - each store is charged in the Stripe account its routing entry names, from credential sets the connector stores encrypted in commercetools Custom Objects; a store with no routing entry is refused unless the default-account option is on (set through the admin endpoint), and then it is charged in the account of the STRIPE_* keys, which stays the default account. true requires STRIPE_CREDENTIALS_MASTER_KEY (startup aborts if it is missing or malformed) and the manage_key_value_documents scope on CTP_CLIENT_ID. Any value other than true or false aborts startup.'
           default: 'false'
         - key: STRIPE_API_VERSION
           description: Stripe API version to use (example - 2025-12-15.clover).
@@ -601,6 +613,9 @@ deployAs:
           description: Custom type key for Stripe customer ID.
           required: true
           default: 'payment-connector-stripe-customer-id'
+        - key: CT_CUSTOM_TYPE_STRIPE_TRANSACTION_KEY
+          description: 'Optional. Custom type key for the Stripe account recorded on a payment initial transaction. Created by post-deploy only when STRIPE_MULTI_ACCOUNT_ENABLED is true.'
+          default: 'payment-connector-stripe-transaction'
         - key: CT_CUSTOM_TYPE_SUBSCRIPTION_LINE_ITEM_KEY
           description: Custom type key for subscription line item.
           required: true
@@ -614,7 +629,7 @@ deployAs:
           description: commercetools client secret.
           required: true
         - key: CTP_CLIENT_ID
-          description: commercetools client ID with manage_payments, manage_orders, view_sessions, view_api_clients, manage_checkout_payment_intents, introspect_oauth_tokens, manage_types and view_types scopes
+          description: commercetools client ID with manage_payments, manage_orders, view_sessions, view_api_clients, manage_checkout_payment_intents, introspect_oauth_tokens, manage_types and view_types scopes, plus manage_key_value_documents when STRIPE_MULTI_ACCOUNT_ENABLED is true
           required: true
         - key: STRIPE_SECRET_KEY
           description: Stripe secret key (example - sk_*****).
@@ -622,6 +637,8 @@ deployAs:
         - key: STRIPE_WEBHOOK_SIGNING_SECRET
           description: Stripe Webhook signing secret  (example - whsec_*****).
           required: true
+        - key: STRIPE_CREDENTIALS_MASTER_KEY
+          description: 'Required only when STRIPE_MULTI_ACCOUNT_ENABLED is true. Encrypts the Stripe secrets of every credential set the connector stores in commercetools. Format - v1:<base64 of 32 random bytes>; generate it as docs/multi-account/security.md shows (straight to your clipboard, never on screen); spaces around the colon and the comma are ignored. To rotate, put the new key first and keep the old one - v2:<new>,v1:<old>. It is a random key, not a password - the connector encrypts with it. A missing or malformed value fails the deploy at post-deploy; the log names the entry, never its value. A secured value is never shown again once saved - keep a copy in your secrets manager. Without it, the stored sets, routing and rules no longer verify and must be loaded again (docs/multi-account/security.md).'
 
 ```
 
@@ -640,12 +657,15 @@ Here, you can see the details about various variables in the configuration
 - `STRIPE_LAYOUT`: Stripe allows you to customize the Payment Element's Layout to fit your checkout flow (accordions or tabs). Default value is `{"type":"tabs","defaultCollapsed":false}`
 - `STRIPE_APPLE_PAY_WELL_KNOWN`: Domain association file from Stripe. We can find more information in this [link](https://stripe.com/files/apple-pay/apple-developer-merchantid-domain-association).
 - `CTP_CLIENT_SECRET`: The client secret of commercetools composable commerce user account. It is used in commercetools for clients to communicate with commercetools composable commerce via SDK.
-- `CTP_CLIENT_ID`: The client ID of your commercetools composable commerce user account. It is used in commercetools for clients to communicate with commercetools composable commerce via SDK. Expected scopes are: `manage_payments` `manage_orders` `view_sessions` `view_api_clients` `manage_checkout_payment_intents` `introspect_oauth_tokens` `manage_types` `view_types`.
+- `CTP_CLIENT_ID`: The client ID of your commercetools composable commerce user account. It is used in commercetools for clients to communicate with commercetools composable commerce via SDK. Expected scopes are: `manage_payments` `manage_orders` `view_sessions` `view_api_clients` `manage_checkout_payment_intents` `introspect_oauth_tokens` `manage_types` `view_types`, plus `manage_key_value_documents` when `STRIPE_MULTI_ACCOUNT_ENABLED` is `true`.
 - `STRIPE_SECRET_KEY`: Stripe authenticates your API requests using your account's API keys
 - `STRIPE_PUBLISHABLE_KEY`: Stripe authenticates your frontend requests using your account's Publishable keys
 - `STRIPE_WEBHOOK_ID`: Stripe unique identifier for the [Webhook Endpoints](https://docs.stripe.com/api/webhook_endpoints)
 - `STRIPE_WEBHOOK_SIGNING_SECRET`: Stripe Secret key to verify webhook signatures using the official libraries. This key is created in the [Stripe dashboard Webhook](https://docs.stripe.com/webhooks).
 - `MERCHANT_RETURN_URL`: Merchant return URL used on the [confirmPayment](https://docs.stripe.com/js/payment_intents/confirm_payment) return_url parameter. The Buy Now Pay Later payment methods will send the Stripe payment_intent in the URL; the Merchant will need to retrieve the payment intent and look for the metadata `ct_payment_id` to be added in the commercetools Checkout SDK `paymentReference`.
+- `STRIPE_ACCEPTED_APPLICATION_KEYS` (recommended): comma-separated commercetools applicationKeys whose sessions this deployment serves. Once set, a session's `applicationKey`, when it has one, must be listed here (even if its `processorUrl` is accepted); a session without one must carry a `processorUrl` this deployment accepts. Any other session — another application's, or one with neither — gets `401 Session was not issued for this processor` on all session routes. Not set: the connector does not check which application a session belongs to, and post-deploy prints a warning.
+- `STRIPE_ACCEPTED_PROCESSOR_URLS` (optional): comma-separated processor URLs accepted as a session's `processorUrl` besides this deployment's URL; needed when you serve the processor behind your own domain and your sessions carry that domain. A session whose `processorUrl` is any other URL gets `401`.
+- `STRIPE_ACCEPTED_PAYMENT_INTERFACES` (optional): comma-separated `paymentInterface` names your sessions carry besides `stripe`. A session whose `paymentInterface` is any other name gets `401 Session was not issued for this processor` on all session routes, so another connector's name is never written on a Payment; a session without one gets `stripe`. Payments count as this connector's own only under `stripe` or a listed name. Add any custom name your sessions carry before upgrading.
 - `STRIPE_SAVED_PAYMENT_METHODS_CONFIG`: Stripe allows you to configure the saved payment methods in the Payment Element, refer to [docs](https://docs.stripe.com/api/customer_sessions/object#customer_session_object-components-payment_element-features). This feature is disabled by default. To enable it, you need to add the expected customer session object. Default value is `{"payment_method_save":"disabled"}`
 - `STRIPE_COLLECT_BILLING_ADDRESS`: Stripe allows you to collect the shipping address in the Payment Element. If you want to collect the shipping address, you need to set this value to `never`. The default value is `auto`. More information can be found [here](https://docs.stripe.com/payments/payment-element/control-billing-details-collection).
 - `STRIPE_SUBSCRIPTION_PAYMENT_HANDLING`: Defines the strategy for handling subscription payments. Options are:
@@ -664,8 +684,8 @@ Here, you can see the details about various variables in the configuration
   - Example: `{"DE":{"captureMethod":"automatic","euBankTransferCountry":"DE"},"MX":{"captureMethod":"manual"}}`
   - **Bank transfers have no enable flag here, by design.** Whether the rail is offered at all is a Stripe Dashboard setting for the whole account; whether the widget can render it is `STRIPE_PAYMENT_FLOW`. This map resolves only the two conflicts the Dashboard cannot see: `captureMethod`, because manual capture and an `off_session`/`on_session` mandate each remove `customer_balance` from the methods Stripe resolves; and `euBankTransferCountry`, which only chooses which of your IBANs a EUR shopper is told to wire to. Omit the latter and Stripe shows an Irish IBAN, valid for every eurozone shopper since SEPA is a single payment area.
   - **Two failure modes.** Malformed JSON, a non-object map or a non-object rule **abort startup** — there is no per-field fallback. An unknown field or an invalid **value** does not abort: it is reported to the deploy log and ignored, so that one setting falls back to its default and the deployment survives a typo.
-- `STRIPE_ENABLE_MULTI_OPERATIONS`: **Opt-in Feature** - Enables multicapture and multirefund support.
-  - `true`: Enables multiple partial captures and multiple refunds on payments. Sets `request_multicapture: 'if_available'` on payment intents. Processes `charge.updated` and `charge.refunded` webhook events.
+- `STRIPE_ENABLE_MULTI_OPERATIONS`: **Opt-in Feature** - Enables multicapture support. Refunds are recorded the same way whatever this setting.
+  - `true`: Enables multiple partial captures on payments. Sets `request_multicapture: 'if_available'` on payment intents. Processes `charge.updated` webhook events.
   - `false` (default): Standard single-capture payment processing. Webhook events are gracefully skipped with informative logging.
   - **Prerequisites**: Requires multicapture enabled in your Stripe account AND `STRIPE_CAPTURE_METHOD=manual`
   - **See**: [Multiple Refunds and Multicapture Documentation](./docs/multiple-refunds-multicapture.md) for detailed configuration
@@ -674,6 +694,15 @@ Here, you can see the details about various variables in the configuration
 - `CT_CUSTOM_TYPE_STRIPE_CUSTOMER_KEY`: Custom type key for Stripe customer ID. Default: `payment-connector-stripe-customer-id`.
 - `CT_CUSTOM_TYPE_SUBSCRIPTION_LINE_ITEM_KEY`: Custom type key for subscription line item. Default: `payment-connector-subscription-line-item-type`.
 - `CT_PRODUCT_TYPE_SUBSCRIPTION_KEY`: Product type key for subscription information. Default: `payment-connector-subscription-information`.
+- `STRIPE_MULTI_ACCOUNT_ENABLED`: **Optional, default `false`.** `false` keeps one Stripe account, configured by the `STRIPE_*` variables, exactly as before.
+  - `true` turns on multi-account mode: each store is charged in the Stripe account its routing entry names, from credential sets the connector stores encrypted in the commercetools Custom Objects container `stripe-connector`, managed through the admin endpoint `/admin/configuration`. A store with no routing entry is refused unless the default-account option is on; the account of `STRIPE_SECRET_KEY` stays the default account. In this mode `STRIPE_PAYMENT_BEHAVIOR_RULES` is ignored (reported once at startup, not parsed) and per-store rules live in the `rules` document of the same container.
+  - `true` requires `STRIPE_CREDENTIALS_MASTER_KEY` and the `manage_key_value_documents` scope on `CTP_CLIENT_ID`.
+  - Any value other than `true` or `false` aborts startup, post-deploy and pre-undeploy.
+- `STRIPE_CREDENTIALS_MASTER_KEY`: **Secured; required only when `STRIPE_MULTI_ACCOUNT_ENABLED` is `true`.** Encrypts the Stripe secrets of every credential set and signs every configuration document the connector stores in commercetools. Format: `v1:<base64 of 32 random bytes>`; generate it as [`docs/multi-account/security.md`](./docs/multi-account/security.md#the-master-key) shows, straight to your clipboard, never on screen. To rotate, put the new key first and keep the old one (`v2:<new>,v1:<old>`): the first key encrypts and any listed key decrypts. With the switch on, a missing or malformed value aborts startup, post-deploy and pre-undeploy.
+  - It is a random key, not a password. **Keep a copy in your secrets manager**: a secured value is never shown again. Generating, rotating and recovering it: [`docs/multi-account/security.md`](./docs/multi-account/security.md#the-master-key).
+- `CT_CUSTOM_TYPE_STRIPE_TRANSACTION_KEY`: Optional. Custom type key for the connector-owned transaction type that records the Stripe account of a payment in multi-account mode. Created by post-deploy only when `STRIPE_MULTI_ACCOUNT_ENABLED` is `true`. Default: `payment-connector-stripe-transaction`.
+
+**Using several Stripe accounts? Start at [`docs/multi-account/`](./docs/multi-account/README.md).** It holds everything about this mode in one place: a one-page overview, a step-by-step quick start, the setup and the checks before switching it on, where each secret lives and how to look after the master key, which webhooks you create and which the connector creates, day-to-day operations, limits, troubleshooting, a FAQ, and a Postman collection that runs the setup step by step.
 
 ## Development
 

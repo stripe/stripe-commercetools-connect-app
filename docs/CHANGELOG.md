@@ -1,10 +1,75 @@
 # Changelog
 
-> **Also maintained at `CHANGELOG.md` in the repository root.** ACH Direct Debit and bank
-> transfers are recorded in both, with identical content, as the start of converging the two.
-> Keep new entries in sync.
-
 ## Latest
+
+### v1.8.0
+
+**Changed:**
+
+- **Serve the processor behind your own domain**, with that domain as the session's `processorUrl`? List it in
+  `STRIPE_ACCEPTED_PROCESSOR_URLS` before upgrading, or every session route answers `401`.
+- **Do your sessions carry a custom `paymentInterface`** (anything other than `stripe`)? List it in
+  `STRIPE_ACCEPTED_PAYMENT_INTERFACES` before redeploying, or every session route answers `401`. Existing Payments are
+  not modified; those under a listed name keep counting as the connector's own. This connector does not read the checkout connector's
+  `PAYMENT_INTERFACE`; `stripe` is always accepted.
+- Of the storefront's `stripeConfig.paymentIntent.paymentMethodOptions` (or a `POST /payments` body), only `pix.expires_after_seconds` and `boleto.expires_after_days` (as numbers) are now applied and the rest is ignored with a warning in the processor log, so before upgrading, if your storefront sends `card.capture_method: 'manual'` or `setup_future_usage`, set them on the server instead (`STRIPE_CAPTURE_METHOD=manual` or a payment rule's `captureMethod`; `payment_method_save_usage` in `STRIPE_SAVED_PAYMENT_METHODS_CONFIG` or a payment rule's `setupFutureUsage`). The server setting applies to the whole payment, so methods that cannot be captured later (bank transfer, ACH Direct Debit, crypto) are no longer offered with it. A payment in progress with such an option at the upgrade is refused at confirmation: capture it in Stripe to keep it (the order is then created as usual) or cancel it to release the money; otherwise Stripe cancels it when the authorisation expires.
+- Breaking: each refund is now recorded in commercetools as one `Refund` transaction keyed by the Stripe refund id, at that refund's own amount, from `refund.created` / `refund.updated` / `refund.failed`, with its state following the refund (`Pending`, `Success`, `Failure`) and refunds issued in the Stripe Dashboard included, and a refund no longer writes a `Chargeback` transaction — check anything that reads refund or chargeback transactions. Refunds no longer depend on `STRIPE_ENABLE_MULTI_OPERATIONS`, and payments refunded before this version keep their existing transactions.
+- Post-deploy now updates the webhook endpoint `STRIPE_WEBHOOK_ID` names on every deploy when its URL differs or it lacks an event the connector handles (`refund.created` is new), keeping events you added, and fails the deploy if the update fails or the endpoint is disabled; with `STRIPE_WEBHOOK_ID` unset it only warns, naming the refund events to subscribe your endpoint to.
+- The Stripe writes the connector sends now carry idempotency keys derived from the commercetools ids and the request, so a retry within 24 h returns the first result instead of creating a duplicate and an unchanged checkout remount within 24 h reuses its PaymentIntent and payment; the advanced subscription patch keeps a random key unless the caller sends its own `idempotencyKey`.
+- A credential set's `mode` is `standalone` (a Stripe account of its own, sometimes called a direct account) or `platform` (a Stripe Connect platform and its connected accounts).
+- With multi-account mode on, `/operations/status` also requires the `manage_key_value_documents` scope.
+- With multi-account mode on, an event from a Stripe account not configured for that webhook endpoint is answered 200, discarded and logged as `[STRIPE_ACCOUNT_IGNORED]`.
+- With multi-account mode on, a one-time webhook whose commercetools Payment cannot be read for a transient reason is answered non-2xx so Stripe retries, and one for a payment that does not exist is answered 200 and logged as `[STRIPE_PAYMENT_NOT_FOUND]`.
+- With multi-account mode on, a cart that already has a payment the connector created for it continues on that payment's Stripe account, so reassigning a store affects new carts only.
+- With multi-account mode on and no valid version of the rules document, payment creation and `/config-element` are refused (`[STRIPE_RULES_UNAVAILABLE]`) and can be retried, while confirmation, capture, cancel and refund of an existing payment are not affected.
+- The processor now pins `@commercetools/connect-payments-sdk` 1.5.0 (was 1.2.2), with `@commercetools/platform-sdk` 9.5.0 and `@commercetools/ts-client` 5.0.3, and `@commercetools-backend/loggers` 27.11.4 (was 27.9.3) so a single copy is installed.
+- In `createOrder` mode, the payment of a mid-cycle subscription change invoiced immediately (an upgrade, downgrade or quantity change) is added to the subscription's existing order instead of creating a new full order, a $0 or credit invoice of that kind records nothing and is logged, and a redelivered `invoice.paid` no longer records the payment twice.
+- `docs/CHANGELOG.md` is no longer maintained and points to this changelog, and an example multi-account configuration is in `processor/examples/multi-account-configuration.json`.
+- An unchanged checkout remount within 24 hours now reuses the PaymentIntent and commercetools Payment created at mount.
+- With multi-account mode on, Stripe Tax through the tax connector works only for stores on the default account; other stores are refused before any Stripe call.
+
+**Fixed:**
+
+- ISK, UGX and MGA amounts are now converted between commercetools and Stripe units at every exchange with Stripe (payments, captures, refunds, subscription and shipping prices, coupons, Express Checkout and the amounts recorded back in commercetools), so these carts are charged their full value; other currencies are unchanged, ISK, UGX or MGA prices and amount-off coupons already created in Stripe are re-created once at the next checkout that uses them, and existing subscriptions move to the scaled price without proration. Orders and payments created before the upgrade are not corrected.
+- Every refund on a payment, including each partial refund after the first, is now recorded in commercetools as its own transaction as soon as the connector issues it, and no refund records a chargeback.
+- A `payment_intent.succeeded` webhook whose order creation meets no answer, a 409, a 429, any 5xx or a network failure from commercetools is now redelivered by Stripe, while any other status, such as a 400, is still answered 200.
+- `/subscription/withSetupIntent` now reserves the creation on the commercetools cart before calling Stripe, so a second overlapping checkout on the same cart is answered with the first one's subscription and payment (or a retryable 409 `SubscriptionCreationInProgress` if the first fails before recording its subscription or takes over about 10 s), a checkout interrupted after Stripe created the subscription is completed by a later attempt of the shopper without a second subscription or payment as long as the cart keeps its Stripe customer and account, and while a checkout runs the line item's `stripeConnector_stripeSubscriptionId` holds a `reserved:…` marker.
+- `/config-element` now reports the capture method of the payment rule that matches the cart (store, then country), falling back to `STRIPE_CAPTURE_METHOD`, so a cart whose rule sets another capture method can be paid from the Payment Element.
+- An `invoice.payment_failed` event whose invoice Stripe reports as `paid` now records nothing and adds no payment, in every mode, so a late failure no longer marks a collected subscription charge as failed.
+
+**Added:**
+
+- Multiple Stripe accounts in one deployment, off by default: with `STRIPE_MULTI_ACCOUNT_ENABLED=true` and `STRIPE_CREDENTIALS_MASTER_KEY`, each store's payments, subscriptions, backoffice operations and webhooks run on its own Stripe account, read from encrypted, signed credential sets in the commercetools Custom Objects container `stripe-connector`, managed through an admin API under `/admin/configuration` (example in `processor/examples/multi-account-configuration.json`), with a webhook endpoint per credential set at `/stripe/webhooks/{ref}` and per-store payment rules.
+
+**Security:**
+
+- `POST /payments` now passes to Stripe only `pix.expires_after_seconds` and `boleto.expires_after_days` (as numbers) from `paymentMethodOptions`, removing every other option and logging it by name while the request still succeeds, and `POST /confirmPayments` refuses a PaymentIntent in `requires_capture` unless it was created with manual capture.
+- The enabler's build tool `vite` is updated from 7.3.7 to 7.3.8, so `commercetools connect validate` passes its dependency analysis; the built enabler is unchanged.
+- A purchase, a subscription's paid cycle and the subscription management routes now use a Stripe customer only when its `metadata.ct_customer_id` equals the commercetools customer's id — otherwise the purchase is refused before anything is created in Stripe, the cycle is held and the management routes skip that customer — so before upgrading set `metadata.ct_customer_id` on the Stripe customer itself for any `cus_…` id loaded by hand or from another system (customers the connector created carry it already).
+- `POST /confirmPayments/:id` refuses with HTTP 400, writing nothing, a payment whose PaymentIntent was created for another cart than the session's or was not created by the connector, whether multi-account mode is on or off; no configuration change is needed.
+- Every session route now answers `401 Session was not issued for this processor`, before any Stripe or commercetools call, to a session whose `processorUrl` is neither `CONNECT_SERVICE_URL` nor listed in the new optional `STRIPE_ACCEPTED_PROCESSOR_URLS`, whose `paymentInterface` is neither `stripe` nor listed in the new optional `STRIPE_ACCEPTED_PAYMENT_INTERFACES`, or — when the new `STRIPE_ACCEPTED_APPLICATION_KEYS` is set — whose `applicationKey` is not listed; set `STRIPE_ACCEPTED_APPLICATION_KEYS` to your storefront's applicationKey(s), and before upgrading add your own processor domain or your custom `paymentInterface` to the matching setting if your sessions carry one, or every session request gets `401`.
+- `/stripe/webhooks` refuses every event with 400 when `STRIPE_WEBHOOK_SIGNING_SECRET` is empty or only whitespace.
+- With multi-account mode on, a one-time payment webhook whose Stripe account differs from the account recorded on the payment is answered 200, writes nothing and is logged as `[STRIPE_ACCOUNT_MISMATCH]`.
+- `GET /subscription-api/:customerId` now requires the `manage_project` or `manage_subscriptions` scope in both modes, as cancelling, updating and patching already did, and answers 401 otherwise: a merchant backend that lists subscriptions must hold one of the two.
+- When listing a customer's subscriptions fails, `GET /subscription-api/:customerId` answers 400 `{ "subscriptions": [], "error": "Failed to retrieve subscriptions" }` whatever the cause, and logs the cause at warn as `[STRIPE_SUBSCRIPTION_LIST_FAILED]`.
+- With multi-account mode on, a subscription webhook whose Stripe account differs from the subscription's payment is answered 200, writes nothing and is logged as `[STRIPE_ACCOUNT_MISMATCH]`.
+- With multi-account mode on, the admin endpoint, the subscription management routes (list, cancel, update, patch) and `POST /operations/payment-intents/:id` (capture, refund, cancel) accept only a token issued for this commercetools project and answer 401 otherwise; give every caller a token of this project.
+- With multi-account mode on, an apply that would re-create a deleted rules document while its last valid version is still in force answers 409 `DocumentMissing` unless it carries `replaceUnverified: true`, listing in `changes.rulesLost` the store and country rules the replacement drops.
+- Session endpoints still answer `401 Session is not active`, before any handler runs, to a commercetools session that is not bound to a cart: with `connect-payments-sdk` 1.5.0 the connector enforces the binding itself on every session route.
+- A retried or concurrent subscription-creation request for the same cart on `/subscription` or `/subscription/withSetupIntent` now reconciles onto the subscription already created for that cart and its Stripe customer instead of creating a second Stripe Subscription, a reordered or replicated cart gets a fresh subscription, and on a retry a still-`draft` `send_invoice` invoice is sent.
+- A recurring order now holds only the line the renewal invoice billed (its variant, quantity and unit amount, plus a gift line from a cart discount), created from a frozen cart pinned to the version read; a renewal cart with a shipping method or discount code is refused, and a renewal whose order total differs from the invoice total is created and logged as `RENEWAL_TOTAL_DIVERGENCE`.
+- The processor's `semver` dependency goes to 7.8.6, which addresses advisory GHSA-rfgr-cjwv-66j6.
+
+**Configuration:**
+
+- New setting `CT_CUSTOM_TYPE_STRIPE_TRANSACTION_KEY` (processor): optional, default `payment-connector-stripe-transaction`
+- New setting `STRIPE_ACCEPTED_APPLICATION_KEYS` (processor): optional
+- New setting `STRIPE_ACCEPTED_PAYMENT_INTERFACES` (processor): optional
+- New setting `STRIPE_ACCEPTED_PROCESSOR_URLS` (processor): optional
+- New setting `STRIPE_CREDENTIALS_MASTER_KEY` (processor): optional
+- New setting `STRIPE_MULTI_ACCOUNT_ENABLED` (processor): optional, default `false`
+
+---
 
 ### v1.7.11
 
@@ -14,14 +79,13 @@
 
 **Fixed:**
 
-- When a paid subscription's first invoice is not confirmed as an order, the Stripe subscription's collection is paused (kept as draft) and the commercetools payment is flagged, instead of the subscription renewing with no order behind it. The hold is reversible; clearing the flag resumes later cycles. Applies only to the subscription-creation invoice.
-- Subscription first-cycle and renewal invoices preserve the complete checkout shipping address instead of overwriting it with the card's billing address; a cart without a complete address still receives the charge address.
-- The subscription first-cycle amount check compares the full invoice total (after discounts), runs only when positive, tolerates a one-minor-unit rounding difference on discounted invoices, and exempts Stripe-prorated invoices, so a customer balance no longer blocks a legitimate order.
+- When a paid subscription's first invoice is not confirmed as an order, the Stripe subscription's collection is paused (kept as draft) and the commercetools payment is flagged. The hold is reversible; clearing the flag resumes later cycles.
+- Subscription first-cycle and renewal invoices preserve the complete checkout shipping address; a cart without a complete address still receives the charge address.
+- The subscription first-cycle amount check compares the full invoice total (after discounts), so a customer balance no longer blocks a legitimate order.
 - On a subscription cart, a discount the connector cannot represent exactly on Stripe's first invoice is refused with HTTP 400 before any Stripe object is created: a single relative code on a single-line subscription is accepted, while codes on prorated anchors, trials that also bill fees, automatic or code-less discounts, and more than one total-price code are refused. Stripe's first-invoice collection must equal the cart total.
-- Custom-line-item invoice pricing — no double/over-discount, reject credits
 - A cart with more than one subscription line item is refused with HTTP 400 before any Stripe object is created.
 - Custom line items on a subscription cart (for example a setup fee or service charge) are billed on the subscription's first invoice at their total price, using a Stripe product reused per slug; non-positive items are skipped.
-- Error objects in the processor's logs are redacted to a diagnostic whitelist, so logs never contain payment client secrets or bank-transfer instructions; HTTP responses are unchanged.
+- Stripe error objects in the processor's logs are redacted to a diagnostic whitelist, so logs never contain payment client secrets or bank-transfer instructions; HTTP responses are unchanged.
 
 ---
 
@@ -44,7 +108,7 @@ around it. **No configuration**: ACH is a Stripe Dashboard toggle, and none of t
 
 **Added:**
 
-- **ACH Direct Debit on subscriptions**: `POST /subscription/confirm` now retrieves the real PaymentIntent status instead of assuming a synchronous card. `succeeded`/`requires_capture` → `Charge/Success`; `processing` (the ACH debit is in flight, ~2–4 business days) → `Charge/Pending`, resolved later by `invoice.paid` (→ `Success`) or `invoice.payment_failed` (→ `Failure`). Any other status throws as out of scope. A subscription can now sit in `Charge/Pending` for days with no order yet; consumers must handle that state.
+- **ACH Direct Debit on subscriptions**: `POST /subscription/confirm` now retrieves the real PaymentIntent status. `succeeded`/`requires_capture` → `Charge/Success`; `processing` (the ACH debit is in flight, ~2–4 business days) → `Charge/Pending`, resolved later by `invoice.paid` (→ `Success`) or `invoice.payment_failed` (→ `Failure`). Any other status throws as out of scope. A subscription can now sit in `Charge/Pending` for days with no order yet; consumers must handle that state.
 - **ACH late-return flagging**: a subscription-invoice `payment_intent.payment_failed` arriving *after* the invoice was already paid is a post-settlement bank reversal, possible for ~60 days. `processSubscriptionEventLateReturn` now sets the native `paymentStatus.interfaceCode='ach_late_return'` (plus a human-readable `interfaceText`) — but only when an existing `Charge/Success` proves the money had settled; a still-`Pending` charge is an ordinary failure owned by `invoice.payment_failed`. No transaction, order-state or custom-field change: resolution stays in the Stripe Dashboard, like a dispute. The flag should be wired to an alerting channel.
 - **`customer.subscription.deleted` is now registered and handled**: `processSubscriptionEventDeleted` resolves the cart from the subscription's `ct_payment_id` metadata and unfreezes it — idempotent, skips a cart that is not frozen, and touches no payment or order state. The cart still stays frozen through the Smart Retry window; only terminal cancellation releases it.
 
@@ -54,17 +118,16 @@ around it. **No configuration**: ACH is a Stripe Dashboard toggle, and none of t
 
 **Fixed:**
 
-- **Order creation validates the collected amount.** A universal backstop: order creation now requires `pi.amount === currentCartTotal`, `pi.amount_received === pi.amount` and a currency match, comparing integer minor units so JPY is correct; on mismatch it logs an error and returns, plus an idempotency guard that skips an already `Ordered` cart. Plus a freeze on the micro-deposit rail (new `isMicrodepositNextAction`, kept separate from `isBankTransferNextAction` so the 3DS/Boleto release gates stay green).
-- **The subscription-invoice guard is now keyed on the connector's own metadata, not a removed Stripe field.** Now keyed on `METADATA_SUBSCRIPTION_ID_FIELD`, with the invoice reads kept as a fallback for accounts pinned to a pre-Basil version. This also covers `payment_intent.processing` and `payment_intent.payment_failed`, not just the `succeeded` cases.
+- A freeze on the micro-deposit rail (new `isMicrodepositNextAction`, kept separate from `isBankTransferNextAction`).
+- **The subscription-invoice guard is now keyed on the connector's own metadata.** Now keyed on `METADATA_SUBSCRIPTION_ID_FIELD`, with the invoice reads kept as a fallback for accounts pinned to a pre-Basil version. This also covers `payment_intent.processing` and `payment_intent.payment_failed`, not just the `succeeded` cases.
 
 **Documentation:**
 
-- Decisions in `context/decisions/`: `adr-013-async-ach-charge-pending.md`, `adr-014-ach-late-return-flag.md`, `adr-015-redeliver-transient-ct-errors.md`.
-- `context/failure-modes.md` gains the ACH late-return scenario, `context/business-rules/payment-confirmation.md` the backstop rule, and `context/business-rules/subscription-lifecycle.md` the async `Charge/Pending` states.
+- `context/business-rules/payment-confirmation.md` gains the backstop rule, and `context/business-rules/subscription-lifecycle.md` the async `Charge/Pending` states.
 
 **Out of scope, by decision:**
 
-- **ACH micro-deposit verification on subscriptions.** `confirmSubscriptionPayment` throws on `requires_action`, so the rail is not offered for a subscription cart. The one-time path handles micro-deposits and is protected by the backstop; extending it to subscriptions is separate work.
+- **ACH micro-deposit verification on subscriptions.** `confirmSubscriptionPayment` throws on `requires_action`, so the rail is not offered for a subscription cart. The one-time path handles micro-deposits; extending it to subscriptions is separate work.
 - **Modelling an ACH late return as a commercetools reversal.** Reversals stay with Stripe, in line with the same decision already taken for disputes and chargebacks.
 
 ---
@@ -85,8 +148,8 @@ entire configuration, alongside the Bank transfers toggle they already control i
 
 **Changed:**
 
-- **The cart is no longer frozen when the PaymentIntent is created.** Each rail now freezes at its own commitment point — instant rails at confirmation, bank transfer when Stripe issues funding instructions. The split is forced by the rails: a bank transfer confirm returns `requires_action`, which the confirm gate rejects, and the enabler does not call that endpoint on this path.
-- **Confirmation validates the cart's current total** instead of the amount snapshot taken at PaymentIntent creation.
+- **The cart is no longer frozen when the PaymentIntent is created.** Each rail now freezes at its own commitment point — instant rails at confirmation, bank transfer when Stripe issues funding instructions.
+- **Confirmation validates the cart's current total.**
 - `confirmPayments` now logs why it rejected a confirmation.
 - `refunds.create` now carries an idempotency key and stamps the commercetools payment id onto the refund's metadata.
 - `customer_balance` payment method options supplied by the client are discarded rather than rejected. The protection that matters — a browser must not choose which bank account funds are wired to — is unchanged.
@@ -100,7 +163,7 @@ entire configuration, alongside the Bank transfers toggle they already control i
 **Documentation:**
 
 - `context/business-rules/refunds-and-disputes.md` separates refunds, card chargebacks and ACH revocations, with sources. Records that disputes stay in the Stripe Dashboard for every connector, and that a bank transfer has no dispute object at all: reversal is possible only in USD and CAD, within five days, and surfaces as a `customer_cash_balance_transaction` of type `funding_reversed`.
-- `context/workflows/process-bank-transfer-payment.md`, `context/decisions/adr-010-pi-first-elements-initialization.md`.
+- `context/workflows/process-bank-transfer-payment.md`.
 
 **Out of scope, by decision:**
 
@@ -115,23 +178,23 @@ entire configuration, alongside the Bank transfers toggle they already control i
 Adds ownership binding on `POST /subscription/confirm`, and sanitizes an error response on the same route.
 
 **Security:**
-- **Subscription confirm ownership binding**: Now rejects unless `paymentReference` is a member of `cart.paymentInfo.payments[].id`, with a mode-aware `interfaceId` check as defense-in-depth. The structurally identical `updatePaymentIntentStripeSuccessful` guard already existed for the PaymentIntent-confirm path; this brings subscription-confirm into the same protection and documents the pattern in `context/business-rules/payment-ownership-binding.md` so future caller-facing confirmation endpoints apply it directly.
+- **Subscription confirm ownership binding**: Now rejects unless `paymentReference` is a member of `cart.paymentInfo.payments[].id`, with a mode-aware `interfaceId` check. The pattern is documented in `context/business-rules/payment-ownership-binding.md` so future caller-facing confirmation endpoints apply it directly.
 - **Error response sanitization**: Now returns `error.message` or a generic message only, matching the pattern already used elsewhere in the route.
 - **Server-side error log sanitization**: `updatePaymentIntentStripeSuccessful` now uses `log.error('Error updating PaymentIntent to successful in CT', { error })`, consistent with every other catch block in `stripe-payment.service.ts`.
-- **Dependency updates**: pinned `fast-uri@3.1.4` (processor + enabler), `immutable@5.1.9` (enabler), `find-my-way@9.7.0` and `qs@6.15.3` (processor), and `postcss@8.5.24`, `minimatch@10.2.6`/`brace-expansion@5.0.8` (enabler) via `overrides` to clear high-severity SCA findings. Removed the unused `@fastify/static` dependency from processor (confirmed no references in `src/`), which also cleared its own high-severity finding (`GHSA-8pvw-jcv7-9cmj`, `GHSA-83w8-p2f5-377r`).
+- **Dependency updates**: pinned `fast-uri@3.1.4` (processor + enabler), `immutable@5.1.9` (enabler), `find-my-way@9.7.0` and `qs@6.15.3` (processor), and `postcss@8.5.24`, `minimatch@10.2.6`/`brace-expansion@5.0.8` (enabler) via `overrides` to clear high-severity SCA findings. Removed the unused `@fastify/static` dependency from processor, which also cleared its own high-severity finding (`GHSA-8pvw-jcv7-9cmj`, `GHSA-83w8-p2f5-377r`).
 
 ---
 
 ### Subscription Webhook Payment De-duplication and First-Cycle Order Fixes
 
-Corrects subscription payment/order handling: duplicate CT payments/orders on recurring cycles and first-cycle order creation.
+Corrects subscription payment/order handling on recurring cycles and first-cycle order creation.
 
 **Fixed:**
-- **Duplicate / mismatched CT payments on subscription webhooks**: `invoice.paid` (`processSubscriptionEventPaid`) is now the single source of truth for subscription payments. Subscription-invoice `charge.succeeded` / `payment_intent.succeeded` events are ignored in the webhook route via `isFromSubscriptionInvoice()`, so a recurring cycle no longer produces two CT payments/orders. **This supersedes** the `charge.succeeded` config-branching (`handleRecurringChargeOrder`) described in the previous entry — `processSubscriptionEventCharged` is now `@deprecated` and no longer wired.
+- **Subscription webhooks**: `invoice.paid` (`processSubscriptionEventPaid`) is now the single source of truth for subscription payments. Subscription-invoice `charge.succeeded` / `payment_intent.succeeded` events are ignored in the webhook route via `isFromSubscriptionInvoice()`. **This supersedes** the `charge.succeeded` config-branching (`handleRecurringChargeOrder`) described in the previous entry — `processSubscriptionEventCharged` is now `@deprecated` and no longer wired.
 - **Transactions keyed by Stripe invoice id**: subscription CT transactions are keyed by the invoice id (`in_…`) instead of the PaymentIntent id; recurring mixed-cart order composition is corrected accordingly.
 - **PaymentIntent metadata under the invoice-id scheme**: Stripe PaymentIntent metadata (CT order / payment ids) continues to be updated correctly under the new invoice-id keying.
 - **First-cycle order created from the frozen cart**: the first subscription order is created from the frozen cart.
-- **First-cycle failure handling restored**: a failed first-cycle payment again yields the expected composable behavior — no spurious paid order; the failure is reflected on the CT payment/order.
+- **First-cycle failure handling**: a failed first-cycle payment yields the expected behavior; the failure is reflected on the CT payment/order.
 - **Product sale price honored**: subscription line items now charge the effective per-unit amount (`price.discounted ?? price.value`), so a product's sale price is used instead of the list price. Cart-level coupons remain out of scope.
 
 **Security:**
@@ -149,7 +212,6 @@ Corrects subscription payment/order handling: duplicate CT payments/orders on re
 - **`OrderPaymentState` enum**: Introduced `Paid` and `Failed` states to represent the CT order payment outcome per event type. Failed subscription events now create orders with `paymentState: Failed` instead of `Paid`.
 - **Shared `createSubscriptionOrderFromCart` helper**: Consolidates the address-update + order-creation tail block that was duplicated across `processSubscriptionEventPaid`, `processSubscriptionEventCharged`, and `processSubscriptionEventFailed`.
 - **Concurrent-event handling**: `createSubscriptionOrderFromCart` catches `ConcurrentModification` / `409` version-conflict errors and skips gracefully, preventing duplicate order creation when `invoice.paid` and `charge.succeeded` fire in quick succession.
-- **Unfrozen cart warning**: Logs a warning when a subscription order is processed for a cart that was not frozen, indicating the payment may not have originated from this connector.
 
 **Changed:**
 - **Config-based branching in `processSubscriptionEventCharged`**: Recurring `charge.succeeded` events now respect the `subscriptionPaymentHandling` config (`createOrder` vs. `addToExisting`) through a new `handleRecurringChargeOrder` private method, consistent with how `invoice.paid` already worked.
@@ -160,11 +222,10 @@ Corrects subscription payment/order handling: duplicate CT payments/orders on re
 **Refactored:**
 - Extracted `handleRecurringChargeOrder`, `handleFailedEventOrder`, and `resolveFailedPayment` private methods to reduce cognitive complexity in `processSubscriptionEventCharged` and `processSubscriptionEventFailed`.
 - Extracted `hasCompleteAddress`, `unfreezeCartIfNeeded`, and `refreezeCart` private methods from `updateCartAddress` to reduce cognitive complexity and improve readability.
-- Fixed a log template string bug in `processSubscriptionEventCharged` where `updatedPayment.version` was not interpolated.
 - Removed unused `Stripe` import from `ct-payment-creation.service.ts`.
 
 **Tests:**
-- Added `stripe-subscription.service.payment.spec.ts` with coverage for: concurrent events, cart state validation (`Ordered` guard), payment state propagation (`Paid` / `Failed`), config-based branching, and unfrozen cart warning.
+- Added `stripe-subscription.service.payment.spec.ts` with coverage for: concurrent events, cart state validation (`Ordered` guard), payment state propagation (`Paid` / `Failed`), and config-based branching.
 
 **Security:**
 - Processor: resolved `brace-expansion` advisory (`GHSA-f886-m6hf-6m8v`) by adding an `overrides` entry pinning `brace-expansion` to `2.0.3`.
@@ -212,10 +273,8 @@ if (wasFrozen) {
 ```
 
 #### Benefits
-- **Cart Integrity**: Prevents unauthorized or accidental cart modifications during payment processing
 - **Express Checkout Compatibility**: Allows Express Checkout to update shipping information even when cart is frozen
 - **User Experience**: Maintains cart state appropriately based on payment flow stage
-- **Error Resilience**: Continues payment flow even if re-freezing fails, with proper error logging
 
 #### Files Modified
 - `processor/src/services/stripe-shipping.service.ts`: Added cart freezing/unfreezing logic for Express Checkout operations
@@ -415,48 +474,6 @@ These variables allow customization of commercetools custom type keys used by th
 
 ### Current Project Dependencies
 
-**Dependencies (Processor):**
-- `@commercetools/connect-payments-sdk`: 0.27.2
-- `stripe`: ^20.1.0
-- `fastify`: ^5.7.4
-- `@commercetools-backend/loggers`: ^25.2.0
-- `@fastify/type-provider-typebox`: 5.2.0
-- `@fastify/autoload`: 6.3.1
-- `@fastify/cors`: 11.2.0
-- `@fastify/formbody`: 8.0.2
-- `@fastify/http-proxy`: 11.4.1
-- `@fastify/request-context`: 6.2.1
-- `@fastify/static`: 8.3.0
-- `@sinclair/typebox`: 0.34.41
-- `dotenv`: 17.2.3
-- `fastify-plugin`: 5.1.0
-- `fastify-raw-body`: ^5.0.0
-- `fluent-schema`: ^1.1.0
-
-**Dev Dependencies (Processor):**
-- `typescript`: 5.9.3
-- `jest`: 30.2.0
-- `eslint`: 9.39.1
-- `prettier`: 3.7.4
-- `@typescript-eslint/eslint-plugin`: 8.49.0
-- `@typescript-eslint/parser`: 8.49.0
-- `ts-jest`: 29.4.6
-- `ts-node`: 10.9.2
-
-**Dependencies (Enabler):**
-- `@stripe/stripe-js`: ^8.0.0
-- `@babel/preset-typescript`: ^7.28.5
-- `serve`: 14.2.5
-- `ts-node`: ^10.9.2
-
-**Dev Dependencies (Enabler):**
-- `typescript`: 5.9.3
-- `vite`: 7.2.7
-- `jest`: 30.2.0
-- `sass`: 1.96.0
-- `ts-jest`: ^29.4.6
-- `vite-plugin-css-injected-by-js`: 3.5.2
-
 ---
 
 ### Multiple Refunds and Multicapture Implementation
@@ -523,7 +540,6 @@ No migration required - existing functionality remains unchanged with enhanced c
 
 #### Security
 - **Enhanced Validation**: Improved validation for multicapture and refund scenarios
-- **Better Error Handling**: Prevents information leakage through structured error handling
 - **Accurate Transaction Records**: More precise transaction tracking improves audit capabilities
 
 ---
@@ -630,7 +646,6 @@ The `upcomingInvoice` option was confusing because it mixed payment handling str
 
 ### Security
 - **Enhanced Validation**: Improved validation for subscription operations
-- **Better Error Handling**: Prevents information leakage through structured error handling
 - **Comprehensive Testing**: Enhanced security through comprehensive test coverage
 
 ---
@@ -793,7 +808,6 @@ No migration required - existing functionality remains unchanged. The system aut
 ### Security
 - No security changes
 - Enhanced validation for product type operations
-- Improved error handling prevents information leakage
 - Better attribute name standardization enhances data integrity
 - Proper invoice creation ensures secure payment processing
 
@@ -878,7 +892,6 @@ No migration required - existing functionality remains unchanged. The system aut
 ### Security
 - No security changes
 - Enhanced validation for product type operations
-- Improved error handling prevents information leakage
 - Better attribute name standardization enhances data integrity
 
 ---
@@ -969,5 +982,4 @@ No new dependencies added
 ### Security
 - No security changes
 - Enhanced validation for shipping information
-- Improved error handling prevents information leakage
 - Better payment method configuration enhances security 

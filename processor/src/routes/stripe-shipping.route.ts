@@ -11,10 +11,13 @@ import { Type } from '@sinclair/typebox';
 import { log } from '../libs/logger';
 import { StripeShippingService } from '../services/stripe-shipping.service';
 import { SessionHeaderAuthenticationHook } from '@commercetools/connect-payments-sdk';
+import { CartBoundSessionHook } from '../libs/fastify/hooks/cart-bound-session.hook';
 
 type StripeShippingRouteOptions = {
   shippingMethodsService: StripeShippingService;
   sessionHeaderAuthHook: SessionHeaderAuthenticationHook;
+  // Required, no default: a session route registered without it would accept a cart-less session (ADR-028).
+  cartBoundSessionHook: CartBoundSessionHook;
 };
 
 /** The `400: Type.Object({})` response these routes declare. Named so the handlers can send it
@@ -31,7 +34,7 @@ export const stripeShippingRoute = async (
   }>(
     '/shipping-methods',
     {
-      preHandler: [opts.sessionHeaderAuthHook.authenticate()],
+      preHandler: [opts.sessionHeaderAuthHook.authenticate(), opts.cartBoundSessionHook.authenticate()],
       schema: {
         body: ShippingMethodsRequestSchema,
         response: {
@@ -56,7 +59,7 @@ export const stripeShippingRoute = async (
   }>(
     '/shipping-methods/update',
     {
-      preHandler: [opts.sessionHeaderAuthHook.authenticate()],
+      preHandler: [opts.sessionHeaderAuthHook.authenticate(), opts.cartBoundSessionHook.authenticate()],
       schema: {
         body: ShippingUpdateRequestSchema,
         response: {
@@ -80,7 +83,7 @@ export const stripeShippingRoute = async (
   }>(
     '/shipping-methods/remove',
     {
-      preHandler: [opts.sessionHeaderAuthHook.authenticate()],
+      preHandler: [opts.sessionHeaderAuthHook.authenticate(), opts.cartBoundSessionHook.authenticate()],
       schema: {
         response: {
           200: ShippingMethodsResponseSchema,

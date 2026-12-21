@@ -8,6 +8,7 @@ import {
   CommercetoolsOrderService,
   CommercetoolsPaymentService,
   ContextProvider,
+  ErrorAuthErrorResponse,
   Oauth2AuthenticationHook,
   Oauth2AuthenticationManager,
   RequestContextData,
@@ -27,6 +28,14 @@ import { subscriptionRoutes } from '../../src/routes/stripe-subscription.route';
 import { StripeCustomerService } from '../../src/services/stripe-customer.service';
 import { StripeSubscriptionService } from '../../src/services/stripe-subscription.service';
 import { SubscriptionOutcome } from '../../src/dtos/stripe-payment.dto';
+import { CartBoundSessionHook } from '../../src/libs/fastify/hooks/cart-bound-session.hook';
+import { errorHandler } from '../../src/libs/fastify/error-handler';
+import * as Config from '../../src/config/config';
+import * as Logger from '../../src/libs/logger/index';
+import * as Context from '../../src/libs/fastify/context/context';
+
+// No request context here; the real hook, through the real plugins, is covered by test/server/cart-bound-session.wiring.spec.ts.
+const noopCartBoundSessionHook = { authenticate: () => async () => undefined } as unknown as CartBoundSessionHook;
 
 jest.mock('stripe', () => ({
   __esModule: true,
@@ -92,7 +101,10 @@ describe('Stripe Subscription and Customer route APIs', () => {
     ctOrderService: jest.fn() as unknown as CommercetoolsOrderService,
   });
 
-  const spiedCustomerService = new StripeCustomerService(jest.fn() as unknown as CommercetoolsCartService);
+  const spiedCustomerService = new StripeCustomerService(
+    jest.fn() as unknown as CommercetoolsCartService,
+    jest.fn() as unknown as CommercetoolsPaymentService,
+  );
 
   const originalEnv = process.env;
 
@@ -102,12 +114,14 @@ describe('Stripe Subscription and Customer route APIs', () => {
       authorizationHook: spiedAuthorityAuthorizationHook,
       oauth2AuthHook: spiedOauth2AuthenticationHook,
       sessionHeaderAuthHook: spiedSessionHeaderAuthenticationHook,
+      cartBoundSessionHook: noopCartBoundSessionHook,
       subscriptionService: spiedSubscriptionService,
     });
 
     await fastifyApp.register(customerRoutes, {
       prefix: '/',
       sessionHeaderAuthHook: spiedSessionHeaderAuthenticationHook,
+      cartBoundSessionHook: noopCartBoundSessionHook,
       customerService: spiedCustomerService,
     });
   });
@@ -553,7 +567,7 @@ describe('Stripe Subscription and Customer route APIs', () => {
         // Then
         expect(response.statusCode).toEqual(200);
         expect(response.json()).toEqual({ subscriptions: mockSubscriptions });
-        expect(spiedSubscriptionService.getCustomerSubscriptions).toHaveBeenCalledWith(customerId);
+        expect(spiedSubscriptionService.getCustomerSubscriptions).toHaveBeenCalledWith(customerId, undefined);
       });
 
       test('it should return empty array and error on failure', async () => {
@@ -577,7 +591,7 @@ describe('Stripe Subscription and Customer route APIs', () => {
         // Then
         expect(response.statusCode).toEqual(400);
         expect(response.json().subscriptions).toEqual([]);
-        expect(response.json().error).toBe('Failed to get subscriptions');
+        expect(response.json().error).toBe('Failed to retrieve subscriptions');
       });
 
       test('it should return 401 when customerId is undefined', async () => {
@@ -618,7 +632,7 @@ describe('Stripe Subscription and Customer route APIs', () => {
 
         expect(response.statusCode).toEqual(400);
         expect(response.json().subscriptions).toEqual([]);
-        expect(response.json().error).toBe('String error instead of Error object');
+        expect(response.json().error).toBe('Failed to retrieve subscriptions');
       });
     });
 
@@ -1026,6 +1040,214 @@ describe('Stripe Subscription and Customer route APIs', () => {
           outcome: 'error',
         });
       });
+    });
+  });
+
+  // SB3-208: storeKey is a first hint for the account walk. Listing takes the authority changing does, in both
+  // modes (KI-064, SB3-249).
+  describe('storeKey and the list authority (SB3-208, KI-064)', () => {
+    const app = fastify({ logger: false });
+    const authorityCheck = jest.fn<() => Promise<void>>();
+    const service = {
+      getCustomerSubscriptions: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      cancelSubscription: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      updateSubscription: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+      patchSubscription: jest.fn<(...args: unknown[]) => Promise<unknown>>(),
+    };
+    const switchTo = (multiAccountEnabled: boolean) =>
+      jest
+        .spyOn(Config, 'getConfig')
+        .mockReturnValue({ multiAccountEnabled, projectKey: 'proj-1' } as unknown as ReturnType<
+          typeof Config.getConfig
+        >);
+    /** The request's OAuth token, as the SDK's authentication hook leaves it in the request context. */
+    const tokenWith = (scope: string) =>
+      jest.spyOn(Context, 'getRequestContext').mockReturnValue({
+        authentication: { getPrincipal: () => ({ clientId: 'client-1', scope }) },
+      } as unknown as ReturnType<typeof Context.getRequestContext>);
+    const otherProjectLines = () =>
+      (Logger.log.warn as jest.Mock).mock.calls.filter(([m]) => String(m).includes('[STRIPE_SCOPE_OTHER_PROJECT]'));
+    const modified = { id: 'sub_1', status: 'canceled', outcome: SubscriptionOutcome.CANCELED, message: 'ok' };
+
+    beforeAll(async () => {
+      app.setErrorHandler(errorHandler);
+      await app.register(subscriptionRoutes, {
+        prefix: '/',
+        authorizationHook: { authorize: () => () => authorityCheck() } as unknown as AuthorityAuthorizationHook,
+        oauth2AuthHook: { authenticate: () => async () => undefined } as unknown as Oauth2AuthenticationHook,
+        sessionHeaderAuthHook: {
+          authenticate: () => async () => undefined,
+        } as unknown as SessionHeaderAuthenticationHook,
+        cartBoundSessionHook: noopCartBoundSessionHook,
+        subscriptionService: service as unknown as StripeSubscriptionService,
+      });
+      await app.ready();
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    beforeEach(() => {
+      tokenWith('manage_project:proj-1');
+      authorityCheck.mockResolvedValue(undefined);
+      service.getCustomerSubscriptions.mockResolvedValue([]);
+      service.cancelSubscription.mockResolvedValue(modified);
+      service.updateSubscription.mockResolvedValue({ id: 'sub_1', status: 'active' });
+      service.patchSubscription.mockResolvedValue({ id: 'sub_1', status: 'active' });
+    });
+
+    test('storeKey reaches the service on all four routes; absent, undefined', async () => {
+      switchTo(true);
+
+      await app.inject({ method: 'GET', url: '/subscription-api/cust-1?storeKey=store-de' });
+      await app.inject({ method: 'GET', url: '/subscription-api/cust-1' });
+      await app.inject({ method: 'DELETE', url: '/subscription-api/cust-1/sub_1?storeKey=store-de' });
+      await app.inject({
+        method: 'POST',
+        url: '/subscription-api/cust-1?storeKey=store-de',
+        payload: {
+          subscriptionId: 'sub_1',
+          newSubscriptionVariantId: 'prod-1',
+          newSubscriptionPriceId: 'price-1',
+          newSubscriptionVariantPosition: 1,
+        },
+      });
+      await app.inject({
+        method: 'POST',
+        url: '/subscription-api/advanced/cust-1?storeKey=store-de',
+        payload: { id: 'sub_1', params: { metadata: { a: 'b' } } },
+      });
+
+      expect(service.getCustomerSubscriptions.mock.calls).toEqual([
+        ['cust-1', 'store-de'],
+        ['cust-1', undefined],
+      ]);
+      expect(service.cancelSubscription).toHaveBeenCalledWith(
+        expect.objectContaining({ customerId: 'cust-1', subscriptionId: 'sub_1', storeKey: 'store-de' }),
+      );
+      expect(service.updateSubscription).toHaveBeenCalledWith(
+        expect.objectContaining({ customerId: 'cust-1', subscriptionId: 'sub_1', storeKey: 'store-de' }),
+      );
+      expect(service.patchSubscription).toHaveBeenCalledWith(
+        expect.objectContaining({ customerId: 'cust-1', subscriptionId: 'sub_1', storeKey: 'store-de' }),
+      );
+    });
+
+    test.each([false, true])(
+      'an empty storeKey is no hint: served as without one on all four routes (switch %p)',
+      async (on) => {
+        switchTo(on);
+
+        const responses = [
+          await app.inject({ method: 'GET', url: '/subscription-api/cust-1?storeKey=' }),
+          await app.inject({ method: 'DELETE', url: '/subscription-api/cust-1/sub_1?storeKey=' }),
+          await app.inject({
+            method: 'POST',
+            url: '/subscription-api/cust-1?storeKey=',
+            payload: {
+              subscriptionId: 'sub_1',
+              newSubscriptionVariantId: 'prod-1',
+              newSubscriptionPriceId: 'price-1',
+              newSubscriptionVariantPosition: 1,
+            },
+          }),
+          await app.inject({
+            method: 'POST',
+            url: '/subscription-api/advanced/cust-1?storeKey=',
+            payload: { id: 'sub_1', params: { metadata: { a: 'b' } } },
+          }),
+        ];
+
+        expect(responses.map((response) => response.statusCode)).toEqual([200, 200, 200, 200]);
+        expect(service.getCustomerSubscriptions.mock.calls).toEqual([['cust-1', undefined]]);
+        expect(service.cancelSubscription.mock.calls[0][0]).toEqual({
+          customerId: 'cust-1',
+          subscriptionId: 'sub_1',
+          storeKey: undefined,
+        });
+        expect(service.updateSubscription.mock.calls[0][0]).toHaveProperty('storeKey', undefined);
+        expect(service.patchSubscription.mock.calls[0][0]).toHaveProperty('storeKey', undefined);
+      },
+    );
+
+    test.each([true, false])(
+      'GET without the authority is refused exactly as DELETE without it (switch %p)',
+      async (on) => {
+        switchTo(on);
+        authorityCheck.mockRejectedValue(new ErrorAuthErrorResponse('Missing authority'));
+
+        const list = await app.inject({ method: 'GET', url: '/subscription-api/cust-1' });
+        const cancel = await app.inject({ method: 'DELETE', url: '/subscription-api/cust-1/sub_1' });
+
+        expect(list.statusCode).toEqual(401);
+        expect(list.statusCode).toEqual(cancel.statusCode);
+        expect(list.json()).toEqual(cancel.json());
+        expect(service.getCustomerSubscriptions).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each([true, false])('with the authority, served with no warning (switch %p)', async (on) => {
+      switchTo(on);
+
+      const list = await app.inject({ method: 'GET', url: '/subscription-api/cust-1' });
+
+      expect(list.statusCode).toEqual(200);
+      expect(otherProjectLines()).toEqual([]);
+    });
+
+    // R-010: the SDK's hook keeps only the part of a scope before ':', so a token of another project passes it.
+    const allFour = () => [
+      app.inject({ method: 'GET', url: '/subscription-api/cust-1' }),
+      app.inject({ method: 'DELETE', url: '/subscription-api/cust-1/sub_1' }),
+      app.inject({
+        method: 'POST',
+        url: '/subscription-api/cust-1',
+        payload: {
+          subscriptionId: 'sub_1',
+          newSubscriptionVariantId: 'prod-1',
+          newSubscriptionPriceId: 'price-1',
+          newSubscriptionVariantPosition: 1,
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/subscription-api/advanced/cust-1',
+        payload: { id: 'sub_1', params: { metadata: { a: 'b' } } },
+      }),
+    ];
+
+    test('with the switch on, a token of another project is refused on all four routes and reaches no service', async () => {
+      switchTo(true);
+      tokenWith('manage_project:other-project manage_subscriptions:other-project');
+
+      const responses = await Promise.all(allFour());
+
+      expect(responses.map((response) => response.statusCode)).toEqual([401, 401, 401, 401]);
+      expect(service.getCustomerSubscriptions).not.toHaveBeenCalled();
+      expect(service.cancelSubscription).not.toHaveBeenCalled();
+      expect(service.updateSubscription).not.toHaveBeenCalled();
+      expect(service.patchSubscription).not.toHaveBeenCalled();
+    });
+
+    test('with the switch on, manage_subscriptions for this project is enough', async () => {
+      switchTo(true);
+      tokenWith('view_products:proj-1 manage_subscriptions:proj-1');
+
+      const responses = await Promise.all(allFour());
+
+      expect(responses.map((response) => response.statusCode)).toEqual([200, 200, 200, 200]);
+    });
+
+    test('with the switch off, a token of another project is served and logged, naming no customer', async () => {
+      switchTo(false);
+      tokenWith('manage_project:other-project');
+
+      const responses = await Promise.all(allFour());
+
+      expect(responses.map((response) => response.statusCode)).toEqual([200, 200, 200, 200]);
+      expect(otherProjectLines()).toHaveLength(4);
+      expect(JSON.stringify(otherProjectLines())).not.toContain('cust-1');
     });
   });
 });

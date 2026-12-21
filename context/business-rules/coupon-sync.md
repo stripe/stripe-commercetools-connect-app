@@ -30,7 +30,7 @@ Discount codes applied to a CT cart are synchronized to Stripe coupons when a su
 
 **What:** A discount code is translated into a Stripe coupon only when its `DiscountCodeInfo.state` on the cart is `MatchesCart`. No other state is translated, and none reaches a Stripe API call: `ApplicationStoppedByGroupBestDeal` is logged and skipped (`appliesToCart()`); every other state — `MaxApplicationReached`, `DoesNotMatchCart`, `NotActive`, `NotValid`, `ApplicationStoppedByPreviousDiscount`, and any state not on the `ORDERABLE_STATES` whitelist — is refused before that, by Rule 3b, which throws `DiscountCodeNonApplicable` (HTTP 400) (`assertOrderableWithCode()`). If every code on the cart is skipped, `getStripeCoupons()` returns `undefined`, exactly as for a cart carrying no codes.
 
-**Why:** Hub rule — the commerce platform is the source of truth for cart state. `MatchesCart` is the only state in which the discount is part of the CT cart total.
+**Why:** The commerce platform is the source of truth for cart state. `MatchesCart` is the only state in which the discount is part of the CT cart total.
 
 **Invariant:** No Stripe coupon is created, retrieved, deleted, or attached for a discount code whose cart state is not `MatchesCart`.
 

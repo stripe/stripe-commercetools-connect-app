@@ -124,7 +124,7 @@ describe('stripeEvent.converter', () => {
     });
   });
 
-  test('convert a charge.refunded event', () => {
+  test('convert a charge.refunded event: no transaction, refunds are recorded from the refund events (ADR-034)', () => {
     const result = converter.convert(mockEvent__charge_refund_captured);
 
     expect(result).toEqual({
@@ -134,26 +134,7 @@ describe('stripeEvent.converter', () => {
       pspInteraction: {
         response: JSON.stringify(mockEvent__charge_refund_captured),
       },
-      transactions: [
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Refund',
-        },
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Chargeback',
-        },
-      ],
+      transactions: [],
     });
   });
 
@@ -179,26 +160,7 @@ describe('stripeEvent.converter', () => {
       pspInteraction: {
         response: JSON.stringify(event),
       },
-      transactions: [
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'ch_11111',
-          state: 'Success',
-          type: 'Refund',
-        },
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'ch_11111',
-          state: 'Success',
-          type: 'Chargeback',
-        },
-      ],
+      transactions: [],
     });
   });
 
@@ -215,26 +177,7 @@ describe('stripeEvent.converter', () => {
       pspInteraction: {
         response: JSON.stringify(event),
       },
-      transactions: [
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Refund',
-        },
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Chargeback',
-        },
-      ],
+      transactions: [],
     });
   });
 
@@ -289,30 +232,11 @@ describe('stripeEvent.converter', () => {
       pspInteraction: {
         response: JSON.stringify(mockEvent__charge_refund_notCaptured),
       },
-      transactions: [
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Refund',
-        },
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Chargeback',
-        },
-      ],
+      transactions: [],
     });
   });
 
-  test('convert a charge.refunded event with captured: true should return refund transactions', () => {
+  test('convert a charge.refunded event with captured: true returns no transaction either (ADR-034)', () => {
     const event = JSON.parse(JSON.stringify(mockEvent__charge_refund_captured));
     const result = converter.convert(event);
 
@@ -323,26 +247,7 @@ describe('stripeEvent.converter', () => {
       pspInteraction: {
         response: JSON.stringify(event),
       },
-      transactions: [
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Refund',
-        },
-        {
-          amount: {
-            centAmount: 34500,
-            currencyCode: 'MXN',
-          },
-          interactionId: 'pi_11111',
-          state: 'Success',
-          type: 'Chargeback',
-        },
-      ],
+      transactions: [],
     });
   });
 
@@ -434,5 +339,24 @@ describe('stripeEvent.converter', () => {
       const result = converter.convert(event);
       expect(result.pspInteraction?.response).toBe(JSON.stringify(event));
     });
+  });
+
+  // SB3-285: Stripe's 5,000,000 ISK is commercetools' 50,000 ISK.
+  test('converts an ISK payment_intent.succeeded amount back to commercetools units', () => {
+    const event = {
+      ...mockEvent__paymentIntent_succeeded_captureMethodAutomatic,
+      data: {
+        object: {
+          ...mockEvent__paymentIntent_succeeded_captureMethodAutomatic.data.object,
+          amount: 5000000,
+          amount_received: 5000000,
+          currency: 'isk',
+        },
+      },
+    } as Stripe.Event;
+
+    const result = converter.convert(event);
+
+    expect(result.transactions[0].amount).toEqual({ centAmount: 50000, currencyCode: 'ISK' });
   });
 });

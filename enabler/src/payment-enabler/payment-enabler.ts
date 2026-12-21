@@ -57,9 +57,9 @@ export interface StripeElementsConfig {
  */
 export interface StripePaymentIntentConfig {
   /**
-   * Payment method specific options for Stripe PaymentIntent.
-   * These options are merged with backend defaults (frontend takes priority).
-   * Use this to customize behavior for specific payment methods like PIX, Boleto, etc.
+   * Payment method specific options for the Stripe PaymentIntent, sent to the processor on POST /payments.
+   * The processor applies only pix.expires_after_seconds and boleto.expires_after_days, each a number; any
+   * other option is ignored (the processor logs its name), and backend defaults are never replaced.
    * @see https://stripe.com/docs/api/payment_intents/create#create_payment_intent-payment_method_options
    * @example
    * ```typescript

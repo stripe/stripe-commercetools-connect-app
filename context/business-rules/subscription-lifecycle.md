@@ -1,38 +1,38 @@
 # Business Rule: Subscription Lifecycle
 
-> Rules shared with checkout (payment-lifecycle, webhook-handling, customer-session, refunds-reversals, multi-operations) apply here unchanged. This file documents subscription-specific rules only.
+> This file documents subscription-specific rules only.
 
 ---
 
-## Rule 1: Cart is frozen immediately after subscription creation
+## Rule 1: Cart freeze after subscription creation
 
 **What:** After `POST /subscription` creates the Stripe subscription and CT Payment, `freezeCart()` is called, which issues a CT `freezeCart` update action (`cart-client.ts:146-153`). This sets the cart's `cartState` to `'Frozen'` — CT has no boolean `frozen` field; `isCartFrozen()` (`:176`) checks `cart.cartState === 'Frozen'`.
 
 **Why:** A subscription is tied to a fixed set of items and prices at creation time. Allowing cart modifications after subscription initiation would create a mismatch between what Stripe charges each cycle and what CT's cart contains.
 
-**Invariant:** A cart with an active subscription must remain frozen. Never allow line item changes, quantity updates, or price changes on a frozen cart without first canceling or updating the subscription.
+**Invariant:** Never allow line item changes, quantity updates, or price changes on a frozen cart without first canceling or updating the subscription.
 
 **Implementation:** `stripe-subscription.service.ts` → `createSubscription()` → `freezeCart()`
 
 ---
 
-## Rule 2: Cart remains frozen on subscription payment failure
+## Rule 2: Subscription payment failure
 
-**What:** When `invoice.payment_failed` is received for a subscription, the CT Payment is updated with a failed transaction. The cart stays frozen for the duration of the subscription lifecycle.
+**What:** When `invoice.payment_failed` is received for a subscription, the CT Payment is updated with a failed transaction. When the payment is failed or pending, an order that records the failure is minted (`createSubscriptionOrderFromCart()`).
 
-**Why:** Stripe handles payment retries automatically via its Smart Retries / Dunning logic (`invoice.payment_failed` can fire multiple times before the subscription is canceled). Unfreezing the cart on every retry would complicate the billing state.
+**Why:** The connector does not implement cart-level recovery on invoice failure. Stripe handles payment retries automatically via its Smart Retries / Dunning logic (`invoice.payment_failed` can fire multiple times before the subscription is canceled). Unfreezing the cart on every retry would complicate the billing state.
 
-**Invariant:** A transient `invoice.payment_failed` keeps the cart frozen (Stripe may still retry).
+**Invariant:** `processSubscriptionEventFailed()` does not call `unfreezeCart()`; Stripe may still retry a transient invoice failure.
 
 **Implementation:** `stripe-subscription.service.ts` → `processSubscriptionEventFailed()`
 
-**Note — cancellation unfreezes the cart:** When a subscription ends via `customer.subscription.deleted` (merchant cancel, Stripe Dashboard cancel, or Dunning exhaustion), `processSubscriptionEventDeleted()` unfreezes the cart. The cart is unfrozen only on final cancellation, never on a transient `invoice.payment_failed`. See `workflows/process-subscription-management.md`.
+**Note — cancellation unfreezes the cart:** When a subscription ends via `customer.subscription.deleted` (merchant cancel, Stripe Dashboard cancel, or Dunning exhaustion), `processSubscriptionEventDeleted()` unfreezes the cart so it is reusable. See `workflows/process-subscription-management.md`.
 
 ---
 
 ## Rule 3: Subscription products are identified by a hardcoded product type name — not by `CT_PRODUCT_TYPE_SUBSCRIPTION_KEY`
 
-**What:** A line item is considered a subscription item when `item.productType.obj?.name === productTypeSubscription.name` (`findSubscriptionLineItem()` / `assertSingleSubscriptionLineItem()`, and the mixed-cart split in `getAllLineItemPrices()`), where `productTypeSubscription.name` is the **literal string** `'payment-connector-subscription-information'` (`custom-types.ts:84`) — never derived from `CT_PRODUCT_TYPE_SUBSCRIPTION_KEY`. That env var only sets the product type's `key` (`custom-types.ts:85`), which is used solely by post-deploy for CT API lookups (`getTypeByKey()`), not by this runtime discriminator.
+**What:** A line item is considered a subscription item when `item.productType.obj?.name === productTypeSubscription.name` (`findSubscriptionLineItem()` / `assertSingleSubscriptionLineItem()`, and the mixed-cart split in `getAllLineItemPrices()`), where `productTypeSubscription.name` is the **literal string** `'payment-connector-subscription-information'` (`custom-types.ts:150`) — never derived from `CT_PRODUCT_TYPE_SUBSCRIPTION_KEY`. That env var only sets the product type's `key` (`custom-types.ts:151`), which is used solely by post-deploy for CT API lookups (`getTypeByKey()`), not by this runtime discriminator.
 
 **Why:** Mixed carts can contain both subscription and one-time items. The product type is the discriminator. Without it, the connector cannot separate what should recur from what should be charged once. Post-deploy always creates the type with this same hardcoded `name`, regardless of the configured `key`; overriding the env var changes the type's `key`, not the value this runtime check compares against.
 

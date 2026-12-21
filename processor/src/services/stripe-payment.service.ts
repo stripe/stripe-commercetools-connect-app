@@ -5,9 +5,11 @@ import {
   ErrorInvalidOperation,
   Errorx,
   healthCheckCommercetoolsPermissions,
+  Payment,
   statusHandler,
   TransactionData,
 } from '@commercetools/connect-payments-sdk';
+import { PaymentAmount } from '@commercetools/connect-payments-sdk/dist/commercetools/types/payment.type';
 import { EuBankTransferCountry, getBankTransferOptions } from '../mappers/bank-transfer-mapper';
 import {
   CancelPaymentRequest,
@@ -43,29 +45,44 @@ import { stripeApi, wrapStripeError } from '../clients/stripe.client';
 import { log } from '../libs/logger';
 import { StripeEventConverter } from './converters/stripeEventConverter';
 import {
+  authorizationFingerprint,
   convertPaymentResultCode,
+  idempotencyKey,
   isConcurrentModificationError,
   isRetryableCtError,
   paidAmountMatchesTotal,
+  paramsDigest,
   redactError,
 } from '../utils';
+import { fromStripeAmount, stripeAmountMayRound, toStripeAmount } from '../stripe-amount';
 import { CtPaymentCreationService } from './ct-payment-creation.service';
-import { stripeCustomerIdFieldName } from '../custom-types/custom-types';
 import { StripeCustomerService } from './stripe-customer.service';
 import { getCartExpanded, updateCartById, freezeCart, unfreezeCart, isCartFrozen } from './commerce-tools/cart-client';
 import {
   METADATA_CART_ID_FIELD,
   METADATA_ORDER_ID_FIELD,
   METADATA_PAYMENT_ID_FIELD,
+  METADATA_STORE_KEY_FIELD,
   CT_CUSTOM_FIELD_TAX_CALCULATIONS,
+  STOREFRONT_PAYMENT_METHOD_OPTIONS,
 } from '../constants';
 import { addOrderPayment, createOrderFromCart } from './commerce-tools/order-client';
+import { CartWithStore, PaymentBehaviorRule, resolveCartBehavior } from './payment-behavior-resolver';
 import {
-  PaymentBehaviorRule,
-  extractDiscriminator,
-  resolvePaymentBehavior,
-  resolveTrustedPaymentBehavior,
-} from './payment-behavior-resolver';
+  DEFAULT_TARGET,
+  confirmationStanding,
+  createdByThisConnector,
+  eventMayWriteToPayment,
+  multiOperationsFor,
+  notOfThisCart,
+  recordedAccountOf,
+  requestOptionsArgs,
+  requestOptionsFor,
+  resolveForPayment,
+  stripeClientFor,
+  StripeTarget,
+  taxCalculationAccountNotSupported,
+} from './credentials/account-resolver';
 import { StripeSubscriptionService } from './stripe-subscription.service';
 import { CartUpdateAction, TypedMoney } from '@commercetools/platform-sdk';
 
@@ -115,6 +132,192 @@ class PaidWithoutOrderError extends Error {
   }
 }
 
+/**
+ * Raised when the commercetools Payment a webhook event names cannot be read for the account check because of a
+ * transient failure. The check cannot tell a match from a mismatch, so every handler that runs it lets this out of its
+ * catch, including the ones that answer 200 for their other failures: the webhook responds non-2xx and Stripe
+ * redelivers the event, instead of the event being dropped on a failure a redelivery can outlast. A Payment that does
+ * not exist is not raised: redelivering cannot help (ADR-015), so the event is answered 200 with its own line. A real mismatch is not an error and is still answered 200.
+ */
+class AccountCheckReadError extends Error {
+  readonly originalError: unknown;
+
+  constructor(paymentId: string, originalError: unknown) {
+    super(`The payment ${paymentId} could not be read for the webhook account check.`);
+    this.name = 'AccountCheckReadError';
+    this.originalError = originalError;
+  }
+}
+
+/** For the catches that answer 200: lets an AccountCheckReadError out, so that event alone is redelivered. */
+const rethrowIfAccountCheckUnread = (error: unknown): void => {
+  if (error instanceof AccountCheckReadError) throw error;
+};
+
+/**
+ * Whether a handler answers non-2xx for this failed account-check read: processStripeEvent, and the bank-transfer cart
+ * freeze that runs after it for the same event. payment_intent.partially_funded keeps its exclusion from redelivery
+ * even then: it writes no transaction, and it is frequent enough to cause a retry storm.
+ */
+const redeliversAccountCheckFailure = (error: unknown, eventType: string): boolean =>
+  error instanceof AccountCheckReadError && eventType !== StripeEvent.PAYMENT_INTENT__PARTIALLY_FUNDED;
+
+/** The numeric HTTP status a failed read carries, null when it carries none. A network error carries 0. */
+const statusOfReadError = (error: unknown): number | null => {
+  const { httpErrorStatus, statusCode, status } = (error ?? {}) as {
+    httpErrorStatus?: unknown;
+    statusCode?: unknown;
+    status?: unknown;
+  };
+  const numeric = [httpErrorStatus, statusCode, status].find((value) => typeof value === 'number');
+  return (numeric as number | undefined) ?? null;
+};
+
+/**
+ * How a failed account-check read is treated, decided by the structured status and code, never by the message. Only a
+ * read that can never succeed is terminal: the payment does not exist (404 or ResourceNotFound). The id taken from the
+ * event's metadata is URI-encoded into the read's path, so even a malformed one is a 404. Every other failure is
+ * transient, so the event is redelivered: a 5xx, a 409, a 429, a network error or timeout (status 0, or its code only
+ * in `cause`), no status or an unknown one, and a 400, 401 or 403 — on this read a 400 is the token endpoint refusing
+ * the credentials or their scope — a credential fault that is fixed for the whole deployment, after which a redelivery
+ * succeeds. Retrying is the safe direction: a dropped payment_intent.succeeded is a charge with no record. The shared
+ * isRetryableCtError is not used here because its policy is different on this read: it treats a 400, 401 or 403 as
+ * terminal, where here they are a credential fault that a redelivery outlives. This second policy is set by ADR-029
+ * (the account check of SB3-208); isRetryableCtError decides by the same structured status first since SB3-287.
+ */
+type AccountCheckReadFailure = 'transient' | 'not_found';
+
+const accountCheckReadFailureOf = (error: unknown, status: number | null): AccountCheckReadFailure =>
+  status === 404 || (error as { code?: unknown } | null)?.code === 'ResourceNotFound' ? 'not_found' : 'transient';
+
+/** The PaymentIntent an event is about: the object itself, or the one a charge or refund belongs to; null when none. */
+const paymentIntentIdOfEvent = (event: Stripe.Event): string | null => {
+  const object = event.data.object as { id?: string; payment_intent?: string | { id: string } | null };
+  if (event.type.startsWith('payment_intent.')) return object.id ?? null;
+  const paymentIntent = object.payment_intent;
+  return typeof paymentIntent === 'string' ? paymentIntent : (paymentIntent?.id ?? null);
+};
+
+/** The PaymentIntent a refund belongs to; null when it has none. */
+const paymentIntentIdOfRefund = (refund: Stripe.Refund): string | null => {
+  const paymentIntent = refund.payment_intent;
+  return typeof paymentIntent === 'string' ? paymentIntent : (paymentIntent?.id ?? null);
+};
+
+/**
+ * The commercetools state of a refund's transaction (ADR-034), from the refund's current Stripe status and the state
+ * already recorded for it; undefined for a status this connector does not know.
+ *
+ * `pending` and `requires_action` (Stripe needs the customer's bank details, on rails with no instrument to return to)
+ * are Pending: the money has not reached the customer. `succeeded` is Success; `failed` and `canceled` are Failure.
+ * A refund recorded as Success that is back in `requires_action` was returned by the customer's bank: the money is with
+ * the merchant again, so it is Failure. commercetools allows Success → Failure and Failure → Success, never back to
+ * Pending, so a later success is still recorded.
+ *
+ * A `pending` read never changes a recorded Success or Failure. Stripe moves a succeeded refund the bank returned to
+ * `requires_action`, never to `pending`, so a `pending` read after Success is stale — the `refunds.create` answer in
+ * refundPayment, or a delivery that read the refund before another recorded its success — and writing Failure would be
+ * permanent: Stripe sends no further event for a succeeded refund. After Failure, Pending cannot be written.
+ */
+export const refundTransactionState = (
+  status: string | null | undefined,
+  recorded: string | undefined,
+): PaymentStatus | undefined => {
+  switch (status) {
+    case 'pending':
+      if (recorded === PaymentStatus.SUCCESS) return PaymentStatus.SUCCESS;
+      if (recorded === PaymentStatus.FAILURE) return PaymentStatus.FAILURE;
+      return PaymentStatus.PENDING;
+    case 'requires_action':
+      if (recorded === PaymentStatus.SUCCESS || recorded === PaymentStatus.FAILURE) return PaymentStatus.FAILURE;
+      return PaymentStatus.PENDING;
+    case 'succeeded':
+      return PaymentStatus.SUCCESS;
+    case 'failed':
+    case 'canceled':
+      return PaymentStatus.FAILURE;
+    default:
+      return undefined;
+  }
+};
+
+/** The fields of an account-check read failure line: where it happened and the status, never the error's message. */
+const accountCheckReadFields = (
+  event: Stripe.Event,
+  target: StripeTarget,
+  paymentId: string,
+  status: number | null,
+) => ({
+  eventId: event.id,
+  eventType: event.type,
+  paymentId,
+  stripePaymentIntentId: paymentIntentIdOfEvent(event),
+  account: target.account ?? null,
+  status,
+});
+
+/**
+ * The line for an account-check read that a redelivery cannot fix. At error on payment_intent.succeeded, where it means
+ * a charge taken with no commercetools Payment to record it, so an operator can alert on it; at warn otherwise.
+ */
+const logPaymentNotFoundForAccountCheck = (
+  event: Stripe.Event,
+  target: StripeTarget,
+  paymentId: string,
+  failure: Exclude<AccountCheckReadFailure, 'transient'>,
+  status: number | null,
+): void => {
+  const message =
+    '[STRIPE_PAYMENT_NOT_FOUND] The payment a webhook event names does not exist. Nothing written, not redelivered.';
+  const fields = { ...accountCheckReadFields(event, target, paymentId, status), failure };
+  if (event.type === StripeEvent.PAYMENT_INTENT__SUCCEEDED) {
+    log.error(message, fields);
+  } else {
+    log.warn(message, fields);
+  }
+};
+
+/**
+ * The log fields naming where a call went: the account and, when given, the store key. Empty for the default account,
+ * so a single-account deployment logs exactly what it logged before multi-account mode.
+ */
+const accountTrace = (target: StripeTarget, storeKey?: string): Record<string, string | undefined> =>
+  target.account ? { ...(storeKey === undefined ? {} : { storeKey }), account: target.account } : {};
+
+/** The store key in an event object's metadata, for the account-check log lines; null when absent. */
+const storeKeyOfEvent = (event: Stripe.Event): string | null =>
+  (event.data.object as { metadata?: Stripe.Metadata | null }).metadata?.[METADATA_STORE_KEY_FIELD] ?? null;
+
+/** The Stripe Tax calculation references the Stripe Tax connector for commercetools wrote on the cart. Only exactly one is sent. */
+const taxCalculationReferencesOf = (cart: Cart): string[] | undefined =>
+  cart.custom?.fields?.[CT_CUSTOM_FIELD_TAX_CALCULATIONS] as string[] | undefined;
+
+/**
+ * The name of a removed payment method option as it may be logged. The name is written by the caller, so anything
+ * but a plain lower-case method.option pair — too long, or with any other character — becomes a placeholder, and
+ * nothing caller-written needs escaping. Stripe's longest option name today has 41 characters.
+ */
+const loggableOptionName = (name: string): string =>
+  /^[a-z0-9_]{1,64}\.[a-z0-9_]{1,64}$/.test(name) ? name : '(unrecognised name)';
+
+/**
+ * Whether a capture exceeds what is still capturable by its fraction of the Stripe unit alone (MGA): its whole part fits,
+ * only its rounding up does not — `down(amount) ≤ left < up(amount)` — so it may take exactly what is left (ADR-031 §2,
+ * SB3-307 R-232). A whole amount has no fraction, so a whole-unit excess (102.00 against 101) is never absorbed: it is a
+ * real excess, sent as asked for Stripe to refuse. Nothing left → never.
+ */
+const absorbsFraction = (centAmount: number, currencyCode: string, left: number): boolean =>
+  left > 0 &&
+  toStripeAmount(centAmount, currencyCode, 'down') <= left &&
+  left < toStripeAmount(centAmount, currencyCode, 'up');
+
+/**
+ * Stripe refused an idempotency key reused with other parameters (`idempotency_error`, measured in test mode
+ * 2026-12-14) — not a key still in use by another request (`invalid_request_error` / `idempotency_key_in_use`).
+ */
+const isIdempotencyMismatch = (error: unknown): boolean =>
+  (error as { rawType?: string } | null)?.rawType === 'idempotency_error';
+
 export class StripePaymentService extends AbstractPaymentService {
   private stripeEventConverter: StripeEventConverter;
   private customerService: StripeCustomerService;
@@ -123,7 +326,7 @@ export class StripePaymentService extends AbstractPaymentService {
   constructor(opts: StripePaymentServiceOptions) {
     super(opts.ctCartService, opts.ctPaymentService, opts.ctOrderService);
     this.stripeEventConverter = new StripeEventConverter();
-    this.customerService = new StripeCustomerService(opts.ctCartService);
+    this.customerService = new StripeCustomerService(opts.ctCartService, opts.ctPaymentService);
     this.paymentCreationService = new CtPaymentCreationService({
       ctCartService: opts.ctCartService,
       ctPaymentService: opts.ctPaymentService,
@@ -140,9 +343,19 @@ export class StripePaymentService extends AbstractPaymentService {
    */
   public async config(): Promise<ConfigResponse> {
     const config = getConfig();
+    if (!config.multiAccountEnabled) {
+      return { environment: config.mockEnvironment, publishableKey: config.stripePublishableKey };
+    }
+    // Stripe.js must act on the account this cart pays into: the cart's account, not its store's current routing,
+    // because a cart that already has a payment stays on that payment's account (ADR-029). A cart that cannot be
+    // paid is refused here too, so the page never loads Stripe.js on another account.
+    const cart = await this.ctCartService.getCart({ id: getCartIdFromContext() });
+    const target = await this.customerService.resolveCartTarget(cart);
     return {
       environment: config.mockEnvironment,
-      publishableKey: config.stripePublishableKey,
+      publishableKey: target.set?.publishableKey ?? config.stripePublishableKey,
+      // Only where the server itself sends Stripe-Account: a connected account of a platform set.
+      ...(target.stripeAccount && { stripeAccount: target.stripeAccount }),
     };
   }
 
@@ -168,6 +381,8 @@ export class StripePaymentService extends AbstractPaymentService {
             'introspect_oauth_tokens',
             'manage_checkout_payment_intents',
             'manage_types',
+            // Multi-account mode reads and writes its configuration in Custom Objects (ADR-029).
+            ...(getConfig().multiAccountEnabled ? ['manage_key_value_documents'] : []),
           ],
           ctAuthorizationService: paymentSDK.ctAuthorizationService,
           projectKey: getConfig().projectKey,
@@ -232,27 +447,55 @@ export class StripePaymentService extends AbstractPaymentService {
    *
    * @remarks
    * Supports capturing the total or a partial amount multiple times, as allowed by Stripe.
-   * Partial captures are only allowed when STRIPE_ENABLE_MULTI_OPERATIONS is enabled.
+   * Partial captures are only allowed when multi-operations is on: STRIPE_ENABLE_MULTI_OPERATIONS for the default
+   * account, the credential set's own capability in multi-account mode. Runs on the account recorded on the payment.
    *
    * @param {CapturePaymentRequest} request - Information about the ct payment and the amount.
    * @returns Promise with data containing operation status and PSP reference
    */
   public async capturePayment(request: CapturePaymentRequest): Promise<PaymentProviderModificationResponse> {
+    // What this attempt sent, for the warning below when Stripe refuses its key (SB3-307, R-234).
+    let attempt: { stripeAmount: number; sequence: number; target: StripeTarget } | undefined;
     try {
-      const config = getConfig();
+      if (this.requestCurrencyDiffers(request, 'capture')) return this.rejectedModification(request.payment);
+      const target = await this.targetForBackoffice(request.payment, 'capture');
+      if (!target) return this.rejectedModification(request.payment);
+      const multiOperations = multiOperationsFor(target);
       const paymentIntentId = request.payment.interfaceId as string;
       const amountToBeCaptured = request.amount.centAmount;
-      const stripePaymentIntent: Stripe.PaymentIntent = await stripeApi().paymentIntents.retrieve(paymentIntentId);
+      // Stripe units for the PaymentIntent (SB3-285); the idempotency key below keeps the commercetools amount.
+      // Scaled by the currency the payment is in, never the request's: request.amount.currencyCode is a free string
+      // from the operations body, and a wrong one must not move the amount 100x.
+      const paymentCurrency = request.payment.amountPlanned.currencyCode;
+      const stripePaymentIntent: Stripe.PaymentIntent = await stripeClientFor(target).paymentIntents.retrieve(
+        paymentIntentId,
+        ...requestOptionsArgs(target),
+      );
+      // A capture is what the payer pays: a fraction of the Stripe unit (MGA) is rounded up. Partial captures that
+      // each rounded up could then ask for more than the authorization holds (2 x 50.25 → 51 + 51 against 101), so a
+      // capture whose fraction alone exceeds what is still capturable takes exactly the rest (ADR-031 §2, SB3-307
+      // R-232). Any other excess, a whole-unit one included, is real: it goes to Stripe as asked and Stripe refuses it,
+      // instead of being shrunk to fit and reported APPROVED.
+      let amountToBeCapturedStripe = toStripeAmount(amountToBeCaptured, paymentCurrency);
+      if (
+        stripeAmountMayRound(paymentCurrency) &&
+        absorbsFraction(amountToBeCaptured, paymentCurrency, stripePaymentIntent.amount_capturable)
+      ) {
+        amountToBeCapturedStripe = stripePaymentIntent.amount_capturable;
+      }
 
       if (!request.payment.amountPlanned.centAmount) {
         throw new Error('Payment amount is not set');
       }
 
       const cartTotalAmount = request.payment.amountPlanned.centAmount;
-      const isPartialCapture = stripePaymentIntent.amount_received + amountToBeCaptured < cartTotalAmount;
+      // Compared in Stripe units: amount_received is Stripe's, the other two are commercetools'.
+      const isPartialCapture =
+        stripePaymentIntent.amount_received + amountToBeCapturedStripe <
+        toStripeAmount(cartTotalAmount, paymentCurrency);
 
       // Check if partial capture is attempted without multicapture enabled
-      if (isPartialCapture && !config.stripeEnableMultiOperations) {
+      if (isPartialCapture && !multiOperations) {
         log.error('Partial capture attempted without STRIPE_ENABLE_MULTI_OPERATIONS enabled', {
           paymentId: paymentIntentId,
           amountToBeCaptured,
@@ -264,13 +507,46 @@ export class StripePaymentService extends AbstractPaymentService {
         );
       }
 
-      const response = await stripeApi().paymentIntents.capture(paymentIntentId, {
-        amount_to_capture: amountToBeCaptured,
-        ...(isPartialCapture &&
-          config.stripeEnableMultiOperations && {
-            final_capture: false,
-          }),
-      });
+      // Same shape as the refund key: a retry sees the same number of recorded Charge transactions and
+      // is deduplicated, while a later partial capture of the same amount is counted apart. If a retry's
+      // parameters changed (the first capture went through and final_capture flipped), Stripe refuses the
+      // reused key instead of capturing twice.
+      //
+      // Residual, the refund key's own: two captures of the same amount requested before the first one's
+      // Charge is recorded (charge.updated records it, asynchronously) look like a retry and merge into
+      // one. Under-capturing is the safe direction; ADR-030 states it.
+      //
+      // The authorization's state is in the key too: Stripe replays a refusal for the same key for 24 hours,
+      // so a capture refused before the authorization completed must get a new key once its state moves.
+      // Limit (ADR-030): a capture that went through but whose response was lost, retried after the
+      // authorization's state moved and before its Charge is recorded, gets a new key. Today, with no key,
+      // every retry does.
+      const captureSequence = (request.payment.transactions ?? []).filter((tx) => tx.type === 'Charge').length;
+      attempt = { stripeAmount: amountToBeCapturedStripe, sequence: captureSequence, target };
+      const response = await stripeClientFor(target).paymentIntents.capture(
+        paymentIntentId,
+        {
+          amount_to_capture: amountToBeCapturedStripe,
+          // The same flag as the check above: a partial capture sent as final would release the rest of the
+          // authorization, money the merchant could then no longer capture.
+          ...(isPartialCapture &&
+            multiOperations && {
+              final_capture: false,
+            }),
+        },
+        requestOptionsFor(target, {
+          idempotencyKey: idempotencyKey(
+            'capture',
+            [
+              request.payment.id,
+              amountToBeCaptured,
+              captureSequence,
+              authorizationFingerprint(request.payment.transactions),
+            ],
+            target.account,
+          ),
+        }),
+      );
 
       log.info(`Payment modification completed.`, {
         paymentId: paymentIntentId,
@@ -278,7 +554,8 @@ export class StripePaymentService extends AbstractPaymentService {
         result: PaymentModificationStatus.APPROVED,
         trackingId: response.id,
         isPartialCapture: isPartialCapture,
-        multiOperationsEnabled: config.stripeEnableMultiOperations,
+        multiOperationsEnabled: multiOperations,
+        ...accountTrace(target),
       });
 
       return {
@@ -286,12 +563,118 @@ export class StripePaymentService extends AbstractPaymentService {
         pspReference: response.id,
       };
     } catch (error) {
-      log.error('Error capturing payment in Stripe', { error: redactError(error) });
-      return {
-        outcome: PaymentModificationStatus.REJECTED,
-        pspReference: request.payment.interfaceId as string,
-      };
+      this.warnIfKeyReusedWithOtherAmount('capture', request, attempt, error);
+      log.error('Error capturing payment in Stripe', this.backofficeErrorDetails(request.payment, error));
+      return this.rejectedModification(request.payment);
     }
+  }
+
+  /**
+   * The account an operation on an existing payment goes to: the one recorded on it, the default account when none
+   * is (ADR-029). An account that is malformed or no longer configured is refused here, before any Stripe call, and
+   * the operation is answered rejected; it is never sent to another account.
+   */
+  private async targetForBackoffice(payment: Payment, operation: string): Promise<StripeTarget | undefined> {
+    const resolution = await resolveForPayment(payment);
+    if (resolution.ok) return resolution.target;
+    log.error('The account recorded on the payment cannot be used; the operation is rejected.', {
+      operation,
+      paymentId: payment.id,
+      reason: resolution.reason,
+      account: recordedAccountOf(payment) ?? null,
+    });
+    return undefined;
+  }
+
+  /**
+   * SB3-307 (R-234, ADR-031 §6). Where the Stripe amount depends on the live state (MGA's fraction clamp and closing
+   * refund), a retry after a lost response — or a distinct operation that shares the key (KI-051, KI-060) — can
+   * compute another amount under the same key, and Stripe refuses the key. The operation is answered REJECTED, as
+   * before: whether the first one went through cannot be told apart from another operation made under that key, so
+   * nothing is recovered and nothing is executed twice. This warning says so, with what the operator needs to check
+   * the payment in Stripe.
+   */
+  private warnIfKeyReusedWithOtherAmount(
+    operation: 'capture' | 'refund',
+    request: CapturePaymentRequest | RefundPaymentRequest,
+    attempt: { stripeAmount: number; sequence: number; target: StripeTarget } | undefined,
+    error: unknown,
+  ): void {
+    if (!attempt || !stripeAmountMayRound(request.payment.amountPlanned.currencyCode)) return;
+    if (!isIdempotencyMismatch(error)) return;
+    log.warn(
+      `The ${operation} was refused: its idempotency key was already used with another amount. The earlier ${operation} under this key may have gone through — check the payment in Stripe before retrying.`,
+      {
+        paymentId: request.payment.id,
+        paymentIntentId: request.payment.interfaceId,
+        requestedCentAmount: request.amount.centAmount,
+        stripeAmount: attempt.stripeAmount,
+        sequence: attempt.sequence,
+        ...accountTrace(attempt.target),
+      },
+    );
+  }
+
+  /**
+   * The refund amount in Stripe units (SB3-285, ADR-031 §2). A refund goes back to the payer, so a fraction of the
+   * Stripe unit (MGA) is rounded down: never more back than asked. Partial refunds rounded down could then leave a
+   * fraction of an ariary that no request reaches (2 x 50.25 → 50 + 50 against 101), so a refund that, rounded up,
+   * reaches what is still refundable on the charge is the closing one and refunds exactly that rest. Only currencies
+   * whose conversion rounds read the charge; every other currency is converted as before, with no extra Stripe call.
+   */
+  private async refundStripeAmount(request: RefundPaymentRequest, target: StripeTarget): Promise<number> {
+    const currency = request.payment.amountPlanned.currencyCode;
+    const amount = request.amount.centAmount;
+    if (!stripeAmountMayRound(currency)) return toStripeAmount(amount, currency);
+
+    const paymentIntent = await stripeClientFor(target).paymentIntents.retrieve(
+      request.payment.interfaceId as string,
+      { expand: ['latest_charge'] },
+      ...requestOptionsArgs(target),
+    );
+    const charge = paymentIntent.latest_charge as Stripe.Charge | null;
+    const refundable = charge && typeof charge === 'object' ? charge.amount_captured - charge.amount_refunded : 0;
+    const roundedUp = toStripeAmount(amount, currency, 'up');
+    // The closing refund is the one that, rounded up, is exactly what is refundable (50.25 against 51 → 51): only its
+    // fraction is absorbed (SB3-307 R-232). Any other request is rounded down and sent as asked; a real excess, a
+    // whole-unit one included (51.00 against 50), is refused by Stripe instead of being shrunk to fit.
+    if (roundedUp === refundable) return refundable;
+    return toStripeAmount(amount, currency, 'down');
+  }
+
+  /**
+   * SB3-285 (ADR-031 §5): a capture or refund must be in the currency of the payment it acts on. A commercetools payment
+   * and its PaymentIntent have exactly one currency (split tender is separate payments), so a request naming another
+   * one is a caller error; it is refused before Stripe is called. The amount is scaled by the payment's currency in any
+   * case, so this check is defence in depth, not the only barrier.
+   */
+  private requestCurrencyDiffers(
+    request: { payment: Payment; amount: { currencyCode: string } },
+    operation: 'capture' | 'refund',
+  ): boolean {
+    const requested = (request.amount.currencyCode ?? '').toUpperCase();
+    const paymentCurrency = (request.payment.amountPlanned.currencyCode ?? '').toUpperCase();
+    // Fail-safe: a request or a payment with no currency cannot be scaled, so it is refused even when both are empty.
+    if (requested && requested === paymentCurrency) return false;
+    log.error(`${operation} rejected: the requested currency differs from the payment's currency.`, {
+      paymentId: request.payment.id,
+      requestedCurrency: request.amount.currencyCode,
+      paymentCurrency: request.payment.amountPlanned.currencyCode,
+    });
+    return true;
+  }
+
+  private rejectedModification(payment: Payment): PaymentProviderModificationResponse {
+    return { outcome: PaymentModificationStatus.REJECTED, pspReference: payment.interfaceId as string };
+  }
+
+  /**
+   * What a failed backoffice call logs. In multi-account mode it also names the payment and the account it was sent
+   * to, so a wrong account (Stripe answers resource_missing) is visible; with it off, exactly the line as before.
+   */
+  private backofficeErrorDetails(payment: Payment, error: unknown): Record<string, unknown> {
+    if (!getConfig().multiAccountEnabled) return { error: redactError(error) };
+    return { error: redactError(error), paymentId: payment.id, account: recordedAccountOf(payment) ?? null };
   }
 
   /**
@@ -302,23 +685,36 @@ export class StripePaymentService extends AbstractPaymentService {
    */
   public async cancelPayment(request: CancelPaymentRequest): Promise<PaymentProviderModificationResponse> {
     try {
+      const target = await this.targetForBackoffice(request.payment, 'cancel');
+      if (!target) return this.rejectedModification(request.payment);
       const paymentIntentId = request.payment.interfaceId as string;
-      const response = await stripeApi().paymentIntents.cancel(paymentIntentId);
+      // A PaymentIntent is cancelled once, so the payment identifies the operation. The authorization's state
+      // is in the key so that a cancel Stripe refused while the payment was mid-flight is retried, not
+      // replayed as refused for 24 hours, once that state moves.
+      const response = await stripeClientFor(target).paymentIntents.cancel(
+        paymentIntentId,
+        {},
+        requestOptionsFor(target, {
+          idempotencyKey: idempotencyKey(
+            'cancel',
+            [request.payment.id, authorizationFingerprint(request.payment.transactions)],
+            target.account,
+          ),
+        }),
+      );
 
       log.info(`Payment modification completed.`, {
         paymentId: paymentIntentId,
         action: PaymentTransactions.CANCEL_AUTHORIZATION,
         result: PaymentModificationStatus.APPROVED,
         trackingId: response.id,
+        ...accountTrace(target),
       });
 
       return { outcome: PaymentModificationStatus.APPROVED, pspReference: response.id };
     } catch (error) {
-      log.error('Error canceling payment in Stripe', { error: redactError(error) });
-      return {
-        outcome: PaymentModificationStatus.REJECTED,
-        pspReference: request.payment.interfaceId as string,
-      };
+      log.error('Error canceling payment in Stripe', this.backofficeErrorDetails(request.payment, error));
+      return this.rejectedModification(request.payment);
     }
   }
 
@@ -326,35 +722,21 @@ export class StripePaymentService extends AbstractPaymentService {
    * Refund payment in Stripe.
    *
    * @remarks
-   * Creates a refund in Stripe. When STRIPE_ENABLE_MULTI_OPERATIONS is disabled,
-   * webhook-based refund tracking may be limited. Enable the feature flag for
-   * full multirefund support.
+   * Creates a refund in Stripe and records it in commercetools at once (ADR-034 §5); the refund events then keep its
+   * state. Refunds, one or several, do not depend on STRIPE_ENABLE_MULTI_OPERATIONS.
    *
    * @param {RefundPaymentRequest} request - contains amount and {@link https://docs.commercetools.com/api/projects/payments | Payment } defined in composable commerce
    * @returns Promise with mocking data containing operation status and PSP reference
    */
   public async refundPayment(request: RefundPaymentRequest): Promise<PaymentProviderModificationResponse> {
+    // What this attempt sent, for the warning below when Stripe refuses its key (SB3-307, R-234).
+    let attempt: { stripeAmount: number; sequence: number; target: StripeTarget } | undefined;
     try {
-      const config = getConfig();
+      if (this.requestCurrencyDiffers(request, 'refund')) return this.rejectedModification(request.payment);
+      const target = await this.targetForBackoffice(request.payment, 'refund');
+      if (!target) return this.rejectedModification(request.payment);
       const paymentIntentId = request.payment.interfaceId as string;
       const amount = request.amount.centAmount;
-
-      // Check if there are existing successful refunds
-      const existingRefunds = this.ctPaymentService.hasTransactionInState({
-        payment: request.payment,
-        transactionType: 'Refund',
-        states: ['Success'],
-      });
-
-      // Warn if multiple refunds attempted without feature enabled
-      if (existingRefunds && !config.stripeEnableMultiOperations) {
-        log.warn('Multiple refunds attempted without STRIPE_ENABLE_MULTI_OPERATIONS enabled', {
-          paymentId: request.payment.id,
-          paymentIntentId,
-          amount,
-          note: 'Webhook-based refund tracking may not work properly. Consider enabling STRIPE_ENABLE_MULTI_OPERATIONS.',
-        });
-      }
 
       // metadata: the ONLY way a later refund event can find its commercetools payment.
       //
@@ -363,40 +745,67 @@ export class StripePaymentService extends AbstractPaymentService {
       // on — returns undefined and the event is skipped. Stamping it here makes the refund
       // self-describing, matching what ct-payment-creation.service does for PaymentIntents.
       //
-      // A refund issued from the Stripe Dashboard will NOT carry this, and its terminal event is
-      // therefore still unroutable. That gap is real and is not closed here; it needs a fallback that
-      // resolves the PaymentIntent from `refund.payment_intent` and reads the id from there.
+      // A refund issued from the Stripe Dashboard does not carry this; its events are routed through
+      // its PaymentIntent's stamp instead (ctPaymentIdOfRefund, ADR-034 §3).
       //
-      // idempotencyKey: refunds.create was the only Stripe write in this service without one. A
-      // retried commercetools refundPayment — a client retry, a proxy replay, a redelivery — issued a
-      // SECOND real refund against the same payment. Every other write here passes
-      // crypto.randomUUID(), which only dedupes the SDK's own internal retries and does nothing for a
-      // caller that retries; for refunds that difference is money.
+      // idempotencyKey: without one, a retried commercetools refundPayment — a client retry, a proxy
+      // replay, a redelivery — issued a SECOND real refund against the same payment. A random key only
+      // dedupes the SDK's own internal retries and does nothing for a caller that retries; for refunds
+      // that difference is money. This key is the model every other key in the connector follows.
       //
       // The sequence number is what makes a DETERMINISTIC key safe here. Keying on payment + amount
       // alone would collapse two legitimate partial refunds of the same value — a real
       // scenario, since this connector supports multi-refund — returning the first refund and leaving
       // the merchant believing both went out. Counting the Refund transactions already recorded on the
-      // payment separates "the same call again" from "another refund like the last one": a retry sees
-      // the same count and is deduped, while a genuine second refund is issued after the first is
-      // recorded and gets its own key.
+      // payment separates two refunds of the same value: a genuine second refund is issued after the
+      // first is recorded and gets its own key.
       //
-      // Residual: two concurrent first-time refunds of equal amount collapse into one. They are
-      // indistinguishable from a retry at this point, and collapsing is the safe direction.
+      // What the key does NOT cover (ADR-034 §5, accepted): a caller that retries after losing the response. The
+      // refund is recorded in commercetools as soon as Stripe accepts it (below), so a retry that re-reads the
+      // payment counts it and gets a new key: Stripe issues a SECOND real refund. A retry cannot be told apart from
+      // a genuine second refund of the same amount from the payment alone; the base behaved the same once the
+      // webhook had recorded the first. A key the caller supplies is the robust fix, left as a follow-up. Only a
+      // retry that reuses the payment as read before the first attempt (same count) is deduplicated.
+      //
+      // Residual: two concurrent first-time refunds of equal amount collapse into one, the safe direction.
       const refundSequence = (request.payment.transactions ?? []).filter((tx) => tx.type === 'Refund').length;
+
+      // A refund commercetools shows as Failure may still be on its way to the customer: after their bank returned it,
+      // Stripe pays it out again once they give new details, and commercetools cannot go back to Pending (ADR-034 §1).
+      // Issuing another refund then would refund the customer twice. Only Failure refunds are read, so the usual path
+      // makes no extra call.
+      const stillOpen = await this.refundStillOpenInStripe(request.payment, target);
+      if (stillOpen) {
+        log.error(
+          '[STRIPE_REFUND_STILL_OPEN] A refund recorded as failed is still open in Stripe. New refund refused.',
+          {
+            paymentId: request.payment.id,
+            refundId: stillOpen.id,
+            status: stillOpen.status,
+            ...accountTrace(target),
+          },
+        );
+        return this.rejectedModification(request.payment);
+      }
       // REFUND DESTINATION is deliberately not configurable. A bank-transfer refund can return to the
       // shopper's bank account or to their Stripe cash balance, and Stripe's default is used as-is.
       //
       // A per-market toggle is parked, not forgotten — worth revisiting only if a concrete
       // opportunity asks for it. Adding `origin` here without that demand would be config nobody
       // set and nobody tested. See ADR-011.
-      const response = await stripeApi().refunds.create(
+      const refundAmount = await this.refundStripeAmount(request, target);
+      attempt = { stripeAmount: refundAmount, sequence: refundSequence, target };
+      const response = await stripeClientFor(target).refunds.create(
         {
           payment_intent: paymentIntentId,
-          amount: amount,
+          // Stripe units (SB3-285), scaled by the payment's currency, not the request's (a free string in the
+          // operations body); the idempotency key keeps the commercetools amount.
+          amount: refundAmount,
           metadata: { [METADATA_PAYMENT_ID_FIELD]: request.payment.id },
         },
-        { idempotencyKey: `refund-${request.payment.id}-${amount}-${refundSequence}` },
+        requestOptionsFor(target, {
+          idempotencyKey: idempotencyKey('refund', [request.payment.id, amount, refundSequence], target.account),
+        }),
       );
 
       log.info(`Payment modification completed.`, {
@@ -404,17 +813,29 @@ export class StripePaymentService extends AbstractPaymentService {
         action: PaymentTransactions.REFUND,
         result: PaymentModificationStatus.APPROVED,
         trackingId: response.id,
-        multiOperationsEnabled: config.stripeEnableMultiOperations,
-        isMultipleRefund: existingRefunds,
+        ...accountTrace(target),
       });
+
+      // Recorded now, not only when refund.created arrives, so the next refund's sequence above counts this one even
+      // if it is requested before the webhook is delivered: a stale count would give a genuine later refund of the
+      // same amount this refund's key, and Stripe would replay this refund instead of issuing it (SB3-293 N-1). The
+      // refund events then match this transaction by the refund's id. The money has moved either way, so a failure
+      // here is logged and the refund still reported: the refund events record it.
+      try {
+        await this.recordRefund(await this.ctPaymentService.getPayment({ id: request.payment.id }), response);
+      } catch (recordError) {
+        log.warn('Refund issued in Stripe but not yet recorded in commercetools; the refund events will record it.', {
+          paymentId: request.payment.id,
+          refundId: response.id,
+          error: redactError(recordError),
+        });
+      }
 
       return { outcome: PaymentModificationStatus.RECEIVED, pspReference: response.id };
     } catch (error) {
-      log.error('Error refunding payment in Stripe', { error: redactError(error) });
-      return {
-        outcome: PaymentModificationStatus.REJECTED,
-        pspReference: request.payment.interfaceId as string,
-      };
+      this.warnIfKeyReusedWithOtherAmount('refund', request, attempt, error);
+      log.error('Error refunding payment in Stripe', this.backofficeErrorDetails(request.payment, error));
+      return this.rejectedModification(request.payment);
     }
   }
 
@@ -478,18 +899,23 @@ export class StripePaymentService extends AbstractPaymentService {
     try {
       const config = getConfig();
       const cart = await this.ctCartService.getCart({ id: getCartIdFromContext() });
+      // The account this purchase goes to, resolved once: the customer, the PaymentIntent, its metadata and the
+      // commercetools Payment all use it. A store that cannot take payments is refused here, before any Stripe call.
+      const target = await this.customerService.resolveCartTarget(cart);
+      this.refuseTaxCalculationOffDefaultAccount(cart, target);
 
-      // Per-cart behavior rule (only when STRIPE_PAYMENT_BEHAVIOR_RULES is configured).
-      // With no rules configured this is always undefined and every value below falls back to
-      // the flat env vars, which is what keeps the PaymentIntent params byte-identical.
-      const behaviorRule = resolvePaymentBehavior(config.stripePaymentBehaviorRules, cart);
-      if (behaviorRule) {
+      // Per-cart behavior rules: STRIPE_PAYMENT_BEHAVIOR_RULES with multi-account mode off, the rules document with
+      // it on. With no rule matching, both are undefined and every value below falls back to the flat env vars,
+      // which is what keeps the PaymentIntent params byte-identical.
+      const behavior = await resolveCartBehavior(cart);
+      const behaviorRule = behavior.bounded?.rule;
+      if (behavior.bounded) {
         // Log the discriminator alongside the rule: without it an operator can see that some rule
         // matched but not which map entry produced it. Merchant config, never a Stripe payload.
         log.info('Resolved per-cart payment behavior rule.', {
           cartId: cart.id,
-          discriminator: extractDiscriminator(cart),
-          rule: behaviorRule,
+          discriminator: behavior.bounded.key,
+          rule: behavior.bounded.rule,
         });
       }
 
@@ -503,13 +929,14 @@ export class StripePaymentService extends AbstractPaymentService {
       // behaviorRule only lets a shopper SELECT AMONG policies the merchant already authored, while
       // these two name where money and instructions go. See extractCountry's docblock.
       //
-      // Resolved through resolveTrustedPaymentBehavior, NOT behaviorRule: all three must be
-      // unselectable by a shopper-typed billing country. The two resolutions differ only for a cart with no
+      // The trusted half of resolveCartBehavior, NOT behaviorRule: all three must be
+      // unselectable by a shopper-typed billing country, the two bank
+      // transfer fields included. The two resolutions differ only for a cart with no
       // cart.country whose billing country happens to match a rule key.
       //
       // On flowType specifically: the enabler consumes the copy returned by initializeCartPayment, not
       // this one, and uses it to decide whether to create the PaymentIntent before mount.
-      const trustedRule = resolveTrustedPaymentBehavior(config.stripePaymentBehaviorRules, cart);
+      const trustedRule = behavior.trusted?.rule;
       const flowType = trustedRule?.flowType ?? config.stripePaymentFlow;
       // Where the resolved value came from, for the discard log only. This mirrors
       // resolveSetupFutureUsage's rule-wins branch exactly: ONLY 'off_session'/'on_session' from a
@@ -524,7 +951,7 @@ export class StripePaymentService extends AbstractPaymentService {
         {
           cartId: cart.id,
           valueSource: ruleSuppliedSetupFutureUsage ? 'rule' : 'global',
-          ruleKey: ruleSuppliedSetupFutureUsage ? extractDiscriminator(cart) : undefined,
+          ruleKey: ruleSuppliedSetupFutureUsage ? behavior.bounded?.key : undefined,
         },
       );
       // The rule's captureMethod is validated at startup, so it needs no cast. Only the flat env
@@ -537,30 +964,36 @@ export class StripePaymentService extends AbstractPaymentService {
         cart.shippingAddress,
         customer?.addresses[0],
       );
-      const stripeCustomerId = customer?.custom?.fields?.[stripeCustomerIdFieldName];
+      const stripeCustomerId = await this.customerService.stripeCustomerIdForPurchase(cart, customer, target);
 
       // Tax calculation integration
-      const taxCalculationReferences = cart.custom?.fields?.[CT_CUSTOM_FIELD_TAX_CALCULATIONS] as string[] | undefined;
+      const taxCalculationReferences = taxCalculationReferencesOf(cart);
       const taxCalculationCount = taxCalculationReferences?.length ?? 0;
       const hasSingleTaxCalculation = taxCalculationCount === 1;
       const hasTaxCalculations = taxCalculationCount > 0;
 
-      // Merge backend defaults with frontend options (frontend takes priority), THEN take back the one
-      // key the frontend must never own.
+      // Keep only the options a storefront request may set, merge them under the backend defaults, THEN
+      // take back the one key the storefront must never own.
       //
-      // THAT ORDER IS THE FEATURE, not an accident to be tidied. mergePaymentMethodOptions gives the
-      // client's paymentMethodOptions the last word, and that field arrives as an unvalidated
-      // Record<string, Record<string, unknown>> on the POST /payments body (dtos/stripe-payment.dto.ts).
-      // Applied BEFORE the merge, a browser holding a valid session could set funding_type,
-      // bank_transfer.type and eu_bank_transfer.country itself — choosing the bank account the money is
-      // wired to, which is exactly what payment-behavior-resolver.ts's trust boundary exists to keep
-      // away from shopper input. The client's selection is a hint; the authority is the merchant's rule.
+      // paymentMethodOptions arrives as an unvalidated Record<string, Record<string, unknown>> on the
+      // POST /payments body (dtos/stripe-payment.dto.ts), from whoever holds the shopper's session. At
+      // Stripe a per-method value overrides the PaymentIntent's own setting — a card capture_method
+      // 'manual' turns an automatic-capture merchant's payment into an authorisation nobody captures — so
+      // storefrontPaymentMethodOptions keeps only the allowlisted pairs, and removes the rest without
+      // refusing the request.
+      //
+      // customer_balance is the one key it passes on, because applyBankTransferOverride owns it. Applied
+      // AFTER the merge, it stops a browser from setting funding_type, bank_transfer.type and
+      // eu_bank_transfer.country itself — choosing the bank account the money is wired to, which is
+      // exactly what payment-behavior-resolver.ts's trust boundary exists to keep away from shopper
+      // input. The client's selection is a hint; the authority is the merchant's rule.
       //
       // NOTE this no longer gates the RAIL, only the IBAN. Bank transfer availability is a Stripe
       // Dashboard setting resolved through automatic_payment_methods, so there is nothing here to
       // enable — see applyBankTransferOverride and getBankTransferOptions.
+      const storefrontOptions = this.storefrontPaymentMethodOptions(options?.paymentMethodOptions, cart.id);
       const paymentMethodOptions = this.applyBankTransferOverride(
-        this.mergePaymentMethodOptions(options?.paymentMethodOptions),
+        this.mergePaymentMethodOptions(storefrontOptions, target),
         {
           currencyCode: amountPlanned.currencyCode,
           euBankTransferCountry: trustedRule?.euBankTransferCountry,
@@ -584,39 +1017,48 @@ export class StripePaymentService extends AbstractPaymentService {
       const effectiveCaptureMethod: CaptureMethod = captureMethod;
       const effectiveSetupFutureUsage = setupFutureUsage;
 
-      const paymentIntent = await stripeApi().paymentIntents.create(
-        this.buildPaymentIntentCreateParams({
-          cart,
-          amountPlanned,
-          stripeCustomerId,
-          setupFutureUsage: effectiveSetupFutureUsage,
-          captureMethod: effectiveCaptureMethod,
-          paymentMethodOptions,
-          taxCalculationReference: hasSingleTaxCalculation ? taxCalculationReferences![0] : undefined,
-        }),
-        {
-          idempotencyKey: crypto.randomUUID(),
-        },
+      const paymentIntentParams = this.buildPaymentIntentCreateParams({
+        cart,
+        amountPlanned,
+        stripeCustomerId,
+        setupFutureUsage: effectiveSetupFutureUsage,
+        captureMethod: effectiveCaptureMethod,
+        paymentMethodOptions,
+        taxCalculationReference: hasSingleTaxCalculation ? taxCalculationReferences![0] : undefined,
+      });
+
+      // The key is derived from the cart's id, its ended attempts and the params; see
+      // paymentIntentIdempotency for why, and for the random-key fallback.
+      const { cartPayments, key } = await this.paymentIntentIdempotency(cart, paymentIntentParams, target);
+
+      const paymentIntent = await stripeClientFor(target).paymentIntents.create(
+        paymentIntentParams,
+        requestOptionsFor(target, { idempotencyKey: key }),
       );
 
       log.info(`Stripe PaymentIntent created.`, {
         ctCartId: cart.id,
         stripePaymentIntentId: paymentIntent.id,
+        // Multi-account mode only: which store and account this payment belongs to.
+        ...accountTrace(target, (cart as CartWithStore).store?.key),
         // Tax calculation integration
         ...(hasTaxCalculations && {
           hasTaxCalculations,
           taxCalculationCount,
         }),
-        // Log if frontend options were applied
-        ...(options?.paymentMethodOptions && {
-          frontendPaymentMethodOptions: Object.keys(options.paymentMethodOptions),
+        // The storefront methods that passed the filter; what was removed is in the warning logged before.
+        // customer_balance is listed when it was sent, although applyBankTransferOverride discarded it.
+        ...(storefrontOptions && {
+          frontendPaymentMethodOptions: Object.keys(storefrontOptions),
         }),
       });
 
-      const paymentReference = await this.paymentCreationService.handleCtPaymentCreation({
-        interactionId: paymentIntent.id,
-        amountPlanned,
+      const paymentReference = await this.keepOrCreateCtPayment({
         cart,
+        cartPayments,
+        paymentIntent,
+        amountPlanned,
+        target,
       });
 
       // THE CART IS NOT FROZEN HERE ANY MORE, and the removal is the point rather than an omission.
@@ -637,8 +1079,8 @@ export class StripePaymentService extends AbstractPaymentService {
       // than the snapshot taken at creation. Without that, moving the freeze later would trade a stuck
       // cart for an amount-shortfall window. The two changes ship together; do not revert one alone.
       //
-      // Still not solved: the PaymentIntent and commercetools Payment created at mount are still
-      // orphaned when the shopper leaves. That needs a deterministic idempotency key on creation.
+      // With the derived key above, mounting again with an unchanged cart returns the same PaymentIntent
+      // and payment instead of a new pair. A shopper who leaves still leaves one unpaid pair behind.
 
       return {
         cartId: cart.id,
@@ -665,6 +1107,119 @@ export class StripePaymentService extends AbstractPaymentService {
       }
       throw wrapStripeError(error);
     }
+  }
+
+  /**
+   * Stripe Tax through the Stripe Tax connector for commercetools works only for stores on the default account in this delivery: a
+   * cart that would send its one tax calculation reference from a store on another account is refused here, before any
+   * Stripe call (taxCalculationAccountNotSupported says why). With the switch off every target is the default one.
+   */
+  private refuseTaxCalculationOffDefaultAccount(cart: Cart, target: StripeTarget): void {
+    const sendsTaxCalculation = taxCalculationReferencesOf(cart)?.length === 1;
+    if (taxCalculationAccountNotSupported(target, (cart as CartWithStore).store?.key, sendsTaxCalculation)) {
+      throw new ErrorInvalidOperation('Stripe Tax is not available for purchases from this store.');
+    }
+  }
+
+  /**
+   * Reads the commercetools payments the cart already carries and derives the idempotency key for
+   * createPaymentIntent's PaymentIntent from them.
+   *
+   * @returns The cart's payments that could be read, and the idempotency key to send to Stripe.
+   */
+  private async paymentIntentIdempotency(
+    cart: Cart,
+    paymentIntentParams: Stripe.PaymentIntentCreateParams,
+    target: StripeTarget,
+  ): Promise<{ cartPayments: Payment[]; key: string }> {
+    // The commercetools payments this cart already carries. An attempt that ended — cancelled or
+    // failed, both recorded by the webhook as a failed Authorization — moves the key on, so the
+    // shopper's next attempt gets a new PaymentIntent. The cart version is deliberately not in the
+    // key: creating the commercetools payment below changes it, and a retry after that write would
+    // otherwise mint a second PaymentIntent.
+    //
+    // If any of the cart's payments cannot be read, the count cannot be trusted: leaving that payment out
+    // keeps or lowers the count, so the derived key would be the one just used or an earlier one, and Stripe
+    // would replay a live attempt (a second commercetools payment for it) or an ended one (a payment that can
+    // never be confirmed). That creation uses a random key instead, as before derived keys: it always creates
+    // a new PaymentIntent, and is not deduplicated.
+    const cartPaymentReads = await Promise.all(
+      (cart.paymentInfo?.payments ?? []).map((reference) =>
+        this.ctPaymentService.getPayment({ id: reference.id }).catch((error) => {
+          log.warn(
+            'A payment of the cart could not be read; this PaymentIntent is created with a random idempotency key, so deduplication is off for it.',
+            {
+              ctCartId: cart.id,
+              ctPaymentId: reference.id,
+              error: redactError(error),
+            },
+          );
+          return undefined;
+        }),
+      ),
+    );
+    const cartPayments = cartPaymentReads.filter((payment): payment is Payment => payment !== undefined);
+    const anyCartPaymentUnreadable = cartPayments.length < cartPaymentReads.length;
+    const endedAttempts = cartPayments.filter((payment) =>
+      this.ctPaymentService.hasTransactionInState({
+        payment,
+        transactionType: 'Authorization',
+        states: ['Failure'],
+      }),
+    ).length;
+
+    return {
+      cartPayments,
+      key: anyCartPaymentUnreadable
+        ? crypto.randomUUID()
+        : idempotencyKey('payment-intent', [cart.id, endedAttempts, paramsDigest(paymentIntentParams)], target.account),
+    };
+  }
+
+  /**
+   * Returns the commercetools payment for the PaymentIntent createPaymentIntent just got from Stripe:
+   * the cart's existing one when Stripe replayed it, otherwise a newly created one.
+   *
+   * @returns The commercetools payment id.
+   */
+  private async keepOrCreateCtPayment({
+    cart,
+    cartPayments,
+    paymentIntent,
+    amountPlanned,
+    target,
+  }: {
+    cart: Cart;
+    cartPayments: Payment[];
+    paymentIntent: Stripe.PaymentIntent;
+    amountPlanned: PaymentAmount;
+    target: StripeTarget;
+  }): Promise<string> {
+    // Stripe replays a PaymentIntent for the same key: a retry, or the payment page mounted again with
+    // nothing changed. When the cart already has the payment for it, keep that payment instead of adding
+    // a second one, and repeat the metadata write in case the first run stopped before it. That payment was
+    // created for this same PaymentIntent, so it already records the same account.
+    const existingPaymentId = cartPayments.find((payment) => payment.interfaceId === paymentIntent.id)?.id;
+    if (existingPaymentId) {
+      await this.paymentCreationService.updatePaymentMetadata({
+        cart,
+        ctPaymentId: existingPaymentId,
+        paymentIntentId: paymentIntent.id,
+        target,
+      });
+      log.info('Stripe PaymentIntent replayed; the cart already has its commercetools payment.', {
+        ctCartId: cart.id,
+        ctPaymentId: existingPaymentId,
+        stripePaymentIntentId: paymentIntent.id,
+      });
+      return existingPaymentId;
+    }
+    return this.paymentCreationService.handleCtPaymentCreation({
+      interactionId: paymentIntent.id,
+      amountPlanned,
+      cart,
+      target,
+    });
   }
 
   /**
@@ -725,7 +1280,7 @@ export class StripePaymentService extends AbstractPaymentService {
    *
    * Reachability of THIS METHOD, verified rather than assumed: it is called only on the one-time
    * createPaymentIntent path. StripeSubscriptionService runs its own off_session / SetupIntent flow
-   * and never calls resolvePaymentBehavior, so pi_first cannot strip an off-session mandate from a
+   * and never calls resolveCartBehavior, so pi_first cannot strip an off-session mandate from a
    * recurring cart. Note this is a claim about the method, NOT about pi_first as a whole — the same
    * suppression is applied inline in initializeCartPayment for the /config-element response.
    *
@@ -820,7 +1375,7 @@ export class StripePaymentService extends AbstractPaymentService {
         customer: stripeCustomerId,
         setup_future_usage: setupFutureUsage,
       }),
-      amount: amountPlanned.centAmount,
+      amount: toStripeAmount(amountPlanned.centAmount, amountPlanned.currencyCode),
       currency: amountPlanned.currencyCode,
       automatic_payment_methods: {
         enabled: true,
@@ -845,32 +1400,95 @@ export class StripePaymentService extends AbstractPaymentService {
   }
 
   /**
-   * Merges backend default payment method options with frontend provided options.
-   * Frontend options take priority over backend defaults for the same payment method.
+   * The payment method options a storefront request may set, out of what the POST /payments body carries.
    *
-   * @param frontendOptions - Payment method options provided from the frontend
+   * The body comes from whoever holds the shopper's session, so it is not trusted: only the pairs in
+   * STOREFRONT_PAYMENT_METHOD_OPTIONS are kept, each only with a number as its value. Everything else is
+   * removed and the request goes on — a host that sends more keeps working, and the PaymentIntent keeps
+   * the merchant's capture policy. The removed names are logged, never their values.
+   *
+   * customer_balance is passed on as sent: applyBankTransferOverride always replaces it with the
+   * merchant's rule and logs that itself.
+   *
+   * The allowlist is read through a Map, so a name such as constructor or __proto__ matches nothing, and
+   * only allowlisted method names are written to the result. Kept options stay in the order they were
+   * sent, and a method with nothing kept is left out, so a request that sends only allowed options gives
+   * the same params — and the same idempotency key — as before.
+   *
+   * @returns The options to merge under the backend defaults, or undefined when the request sent none.
+   */
+  private storefrontPaymentMethodOptions(
+    requested: Record<string, Record<string, unknown>> | undefined,
+    cartId: string,
+  ): Record<string, Record<string, unknown>> | undefined {
+    if (!requested) {
+      return undefined;
+    }
+
+    const kept: Record<string, Record<string, unknown>> = {};
+    const removed: string[] = [];
+    for (const [method, options] of Object.entries(requested)) {
+      if (method === 'customer_balance') {
+        kept[method] = options;
+        continue;
+      }
+      // The route schema checks that a method's value is an object only for names its pattern matches. A
+      // name with a line terminator (\n, \r, U+2028, U+2029) escapes it, so the value may be any JSON value.
+      // null, a string, a number or a boolean is removed whole here; an array is an object, so it falls
+      // through and each index is removed below as an option name that is not allowed.
+      if (!(options instanceof Object)) {
+        removed.push(method);
+        continue;
+      }
+      const allowed = STOREFRONT_PAYMENT_METHOD_OPTIONS.get(method);
+      for (const [option, value] of Object.entries(options)) {
+        // Number.isFinite is false for anything that is not a number.
+        if (allowed?.has(option) && Number.isFinite(value)) {
+          kept[method] = { ...kept[method], [option]: value };
+        } else {
+          removed.push(`${method}.${option}`);
+        }
+      }
+    }
+
+    if (removed.length > 0) {
+      // Names only, never values. How many there are comes from the caller, so at most 20 are logged.
+      log.warn('Removed payment method options a storefront request may not set.', {
+        cartId,
+        removedCount: removed.length,
+        removed: removed.slice(0, 20).map(loggableOptionName),
+      });
+    }
+
+    return kept;
+  }
+
+  /**
+   * Merges the backend's default payment method options with the ones a storefront request may set.
+   * The backend's own value wins for the same option, so card.request_multicapture cannot be replaced.
+   *
+   * @param storefrontOptions - What storefrontPaymentMethodOptions kept of the request
    * @returns Merged payment method options
    */
   private mergePaymentMethodOptions(
-    frontendOptions?: Record<string, Record<string, unknown>>,
+    storefrontOptions?: Record<string, Record<string, unknown>>,
+    target: StripeTarget = DEFAULT_TARGET,
   ): Stripe.PaymentIntentCreateParams.PaymentMethodOptions {
-    const config = getConfig();
-
     const backendDefaults: Record<string, Record<string, unknown>> = {
       card: {
-        ...(config.stripeEnableMultiOperations && { request_multicapture: 'if_available' }),
+        ...(multiOperationsFor(target) && { request_multicapture: 'if_available' }),
       },
     };
 
-    if (!frontendOptions) {
+    if (!storefrontOptions) {
       return backendDefaults as Stripe.PaymentIntentCreateParams.PaymentMethodOptions;
     }
 
-    // Merge: backend defaults + frontend options (frontend takes priority)
-    return Object.entries(frontendOptions).reduce(
+    // Merge: backend defaults + storefront options (the backend's values win)
+    return Object.entries(storefrontOptions).reduce(
       (merged, [method, options]) => ({
         ...merged,
-        [method]: { ...merged[method], ...options },
+        [method]: { ...options, ...merged[method] },
       }),
       backendDefaults,
     ) as Stripe.PaymentIntentCreateParams.PaymentMethodOptions;
@@ -932,6 +1550,80 @@ export class StripePaymentService extends AbstractPaymentService {
   }
 
   /**
+   * The account a confirmation reads its PaymentIntent from: the account recorded on the payment, not the store's
+   * current routing. By now the payment exists, and a store reassigned between mount and confirm must not strand a
+   * payment the shopper already authorised (ADR-029). With multi-account mode on, the payment must be this connector's
+   * Payment of the session's cart: one moved from another cart is refused, never resolved through the account it
+   * records. A legacy Payment (this connector's, with nothing recorded) is on the default account, and the caller checks
+   * its cart against the PaymentIntent. A recorded account that cannot be used is refused too, like a failed retrieve.
+   * Every refusal here comes before any Stripe call.
+   *
+   * With multi-account mode off, nothing is recorded on any Payment, so every Payment is tied to the session's cart the
+   * way a legacy one is: it must be this connector's (refused here otherwise), and its PaymentIntent's cart_id must name
+   * the cart (KI-076, SB3-283; ADR-008 Addendum). Without the cart_id tie, a session of one cart could confirm another
+   * cart's Payment whose PaymentIntent had the same amount; without the creator check, a Payment another API client
+   * created with the caller's PaymentIntent as its interfaceId would be authorised for its own amountPlanned.
+   */
+  private async confirmationTarget(
+    ctPayment: Payment,
+    trace: { ctCartId: string; paymentReference: string; paymentIntentId: string },
+  ): Promise<{ target: StripeTarget; tiedByPaymentIntent: boolean }> {
+    if (!getConfig().multiAccountEnabled) {
+      // The PaymentIntent's cart_id ties the PaymentIntent, not the Payment, which only its interfaceId binds to it and
+      // any back-end client of the merchant can write: the Payment must also be this connector's, as a legacy one is.
+      if (!createdByThisConnector(ctPayment)) {
+        throw notOfThisCart('Invalid PaymentIntent: the payment does not belong to this cart', trace);
+      }
+      return { target: DEFAULT_TARGET, tiedByPaymentIntent: true };
+    }
+    const standing = confirmationStanding(ctPayment, trace.ctCartId);
+    if (standing === 'not-of-this-cart') {
+      throw notOfThisCart('Invalid PaymentIntent: the payment does not belong to this cart', trace);
+    }
+    if (standing === 'legacy') return { target: DEFAULT_TARGET, tiedByPaymentIntent: true };
+    const resolution = await resolveForPayment(ctPayment);
+    if (resolution.ok) return { target: resolution.target, tiedByPaymentIntent: false };
+    log.error('updatePaymentIntentStripeSuccessful: the account recorded on the payment cannot be used.', {
+      paymentReference: trace.paymentReference,
+      paymentIntentId: trace.paymentIntentId,
+      reason: resolution.reason,
+      account: recordedAccountOf(ctPayment) ?? null,
+    });
+    throw new Error('Invalid PaymentIntent: the payment account is not configured');
+  }
+
+  /**
+   * The PaymentIntent a confirmation checks, retrieved from Stripe (source of truth) on the account confirmationTarget
+   * gives. Fail-closed: any retrieve failure rejects the confirmation rather than trusting the client-supplied state.
+   * For a Payment whose cart is recorded nowhere in commercetools (every Payment with multi-account mode off, a legacy
+   * one with it on), the PaymentIntent's cart_id metadata, written at its creation and writable only with the secret key,
+   * must name the session's cart; otherwise the confirmation is refused before anything is written.
+   */
+  private async retrieveForConfirmation(
+    ctPayment: Payment,
+    trace: { ctCartId: string; paymentReference: string; paymentIntentId: string },
+  ): Promise<Stripe.PaymentIntent> {
+    const { target, tiedByPaymentIntent } = await this.confirmationTarget(ctPayment, trace);
+    let stripePaymentIntent: Stripe.PaymentIntent;
+    try {
+      stripePaymentIntent = await stripeClientFor(target).paymentIntents.retrieve(
+        trace.paymentIntentId,
+        ...requestOptionsArgs(target),
+      );
+    } catch {
+      log.warn('updatePaymentIntentStripeSuccessful: failed to retrieve PaymentIntent from Stripe', {
+        paymentIntentId: trace.paymentIntentId,
+        paymentReference: trace.paymentReference,
+      });
+      throw new Error('Invalid PaymentIntent: could not retrieve from Stripe');
+    }
+    if (tiedByPaymentIntent && stripePaymentIntent.metadata?.[METADATA_CART_ID_FIELD] !== trace.ctCartId) {
+      throw notOfThisCart('Invalid PaymentIntent: the payment does not belong to this cart', trace);
+    }
+    return stripePaymentIntent;
+  }
+
+  /**
    * Update the PaymentIntent in Stripe to mark the Authorization in commercetools as successful.
    *
    * @param {string} paymentIntentId - The Intent id created in Stripe.
@@ -945,8 +1637,10 @@ export class StripePaymentService extends AbstractPaymentService {
     const ctCart = await this.ctCartService.getCart({ id: getCartIdFromContext() });
     const ctPayment = await this.ctPaymentService.getPayment({ id: paymentReference });
 
-    // (1) Identity binding — keep composable's existing gate: the CT payment's interfaceId must
-    // match the PaymentIntent id, so we never bind a PI to the wrong CT payment.
+    // (1) Identity binding: the stored CT payment's interfaceId must be the PaymentIntent the caller named. With
+    // multi-account mode off (and for a legacy Payment), the cart tie in retrieveForConfirmation binds only the
+    // PaymentIntent to the session's cart; this equality is what binds the named payment to it. Do not remove it
+    // as redundant: without it, a caller's own PaymentIntent confirms another cart's payment (KI-076, ADR-008 Addendum).
     if (ctPayment.interfaceId !== paymentIntentId) {
       log.error(
         'PaymentIntent ID does not match CT Payment interfaceId — rejecting update to avoid wrong PI to wrong CT payment.',
@@ -964,18 +1658,12 @@ export class StripePaymentService extends AbstractPaymentService {
 
     const amountPlanned = ctPayment.amountPlanned;
 
-    // (2) Retrieve the PaymentIntent from Stripe (source of truth). Fail-closed: any retrieve
-    // failure rejects the confirmation rather than trusting the client-supplied state.
-    let stripePaymentIntent: Stripe.PaymentIntent;
-    try {
-      stripePaymentIntent = await stripeApi().paymentIntents.retrieve(paymentIntentId);
-    } catch {
-      log.warn('updatePaymentIntentStripeSuccessful: failed to retrieve PaymentIntent from Stripe', {
-        paymentIntentId,
-        paymentReference,
-      });
-      throw new Error('Invalid PaymentIntent: could not retrieve from Stripe');
-    }
+    // (2) Retrieve the PaymentIntent from Stripe (source of truth), on the payment's account. Fail-closed.
+    const stripePaymentIntent = await this.retrieveForConfirmation(ctPayment, {
+      ctCartId: ctCart.id,
+      paymentReference,
+      paymentIntentId,
+    });
 
     // (3) Status allowlist — synchronous success/capture, or async settlement (processing).
     const allowedStatuses = ['succeeded', 'requires_capture', 'processing'];
@@ -987,6 +1675,20 @@ export class StripePaymentService extends AbstractPaymentService {
         allowedStatuses,
       });
       throw new Error(`Invalid PaymentIntent: status "${stripePaymentIntent.status}" is not allowed`);
+    }
+
+    // (3b) A held authorisation counts as a success only where the merchant asked for one. requires_capture
+    // means the money is authorised but not collected; on a PaymentIntent whose own capture_method is not
+    // manual it can only come from a per-method option overriding the merchant's policy — possible for
+    // PaymentIntents created before storefront options were restricted — and nobody would capture it.
+    // Refused here, before the cart is frozen or anything is written.
+    if (stripePaymentIntent.status === 'requires_capture' && stripePaymentIntent.capture_method !== 'manual') {
+      log.warn('updatePaymentIntentStripeSuccessful: requires_capture on a PaymentIntent without manual capture', {
+        paymentIntentId,
+        paymentReference,
+        captureMethod: stripePaymentIntent.capture_method,
+      });
+      throw new Error('Invalid PaymentIntent: requires_capture without manual capture');
     }
 
     // (4) Validate amount/currency against the CART'S CURRENT TOTAL — not against
@@ -1018,7 +1720,8 @@ export class StripePaymentService extends AbstractPaymentService {
     // taxedPrice.totalGross when tax has been calculated, totalPrice otherwise — the commercetools
     // convention for the amount actually charged, and the same figure createPaymentIntent used.
     const currentCartTotal = ctCart.taxedPrice?.totalGross ?? ctCart.totalPrice;
-    const expectedCentAmount = currentCartTotal.centAmount;
+    // In Stripe units (SB3-285): ISK/UGX are whole units in commercetools and two-decimal in Stripe.
+    const expectedCentAmount = toStripeAmount(currentCartTotal.centAmount, currentCartTotal.currencyCode);
     const expectedCurrency = (currentCartTotal.currencyCode ?? '').toLowerCase();
     if (stripeAmount !== expectedCentAmount || stripeCurrency !== expectedCurrency) {
       log.warn('updatePaymentIntentStripeSuccessful: amount or currency mismatch', {
@@ -1124,28 +1827,27 @@ export class StripePaymentService extends AbstractPaymentService {
       stripeLayout,
       stripeCollectBillingAddress,
       stripePaymentFlow,
-      stripePaymentBehaviorRules,
     } = getConfig();
     const webElement = paymentType;
     const cart = await getCartExpanded();
-    // flowType ONLY — deliberately narrower than the checkout connector, which also resolves
-    // captureMethod and collectBillingAddress from the rule here (stripe-payment.service.ts:982-983).
-    // Widening this would change behavior for any cart that already matches a rule: such a cart today
-    // receives the flat env var in THIS response while receiving the rule value on the PaymentIntent.
-    // That inconsistency is known and left for a separate change, because closing it here would break
-    // the property that this port ships with zero runtime change. To close it later: resolve an
-    // effectiveCaptureMethod here and use it in BOTH places that read stripeCaptureMethod below — the
-    // log and the returned response. Changing only the response would leave the log reporting the
-    // flat env var while the shopper gets the rule value, which is the worse of the two states.
-    // Then extend the initializeCartPayment tests, including the one that currently pins this gap.
+    // Two fields come from the cart's rule here, each from the same half of resolveCartBehavior that
+    // createPaymentIntent reads it from, so this response and the PaymentIntent can never disagree:
     //
-    // resolveTrustedPaymentBehavior and not resolvePaymentBehavior, for the same reason as in
-    // createPaymentIntent: flowType changes PaymentIntent parameters, so a shopper-typed billing
-    // country must not select it. Kept identical to that call site so the response and the
-    // PaymentIntent can never disagree about which flow the cart is on — if they diverged, the widget
-    // would mount for one strategy while the PaymentIntent was built for the other.
-    const behaviorRule = resolveTrustedPaymentBehavior(stripePaymentBehaviorRules, cart);
+    // - flowType from the trusted half: it changes PaymentIntent parameters, so a shopper-typed billing
+    //   country must not select it. If the two diverged, the widget would mount for one strategy
+    //   while the PaymentIntent was built for the other.
+    // - captureMethod from the bounded half, with the same fallback as createPaymentIntent. Stripe.js
+    //   rejects a confirmation whose Elements capture_method differs from the PaymentIntent's, so a rule
+    //   setting a capture method other than STRIPE_CAPTURE_METHOD could not be paid from the form while
+    //   this response returned the flat env var. The log below reports the same value.
+    //
+    // collectBillingAddress stays the flat env var: this connector ignores it in a rule (config.ts,
+    // RULE_FIELDS_IGNORED_HERE).
+    const behavior = await resolveCartBehavior(cart);
+    const behaviorRule = behavior.trusted?.rule;
     const flowType = behaviorRule?.flowType ?? stripePaymentFlow;
+    const captureRule = behavior.bounded?.rule;
+    const captureMethod = captureRule?.captureMethod ?? (stripeCaptureMethod as CaptureMethod);
     const amountPlanned = await this.ctCartService.getPaymentAmount({ cart });
     const appearance =
       webElement === 'paymentElement' ? stripePaymentElementAppearance : stripeExpressCheckoutAppearance;
@@ -1167,8 +1869,9 @@ export class StripePaymentService extends AbstractPaymentService {
     // pi_first exists for are excluded outright by a setup_future_usage.
     // No dedicated log here, unlike the helper, and for a stronger reason than the log below already
     // reporting both fields: this path can only ever suppress the GLOBAL value. A rule's own
-    // setupFutureUsage never reaches it — initializeCartPayment resolves the rule for flowType only
-    // (see the note above) — so no merchant-configured per-cart mandate can be lost invisibly here.
+    // setupFutureUsage never reaches it — initializeCartPayment resolves the rule for flowType and
+    // captureMethod only (see the note above) — so no merchant-configured per-cart mandate can be lost
+    // invisibly here.
     // That is exactly the loss the helper's log exists to make traceable.
     const setupFutureUsage =
       flowType === 'pi_first' ? undefined : stripeSavedPaymentMethodConfig.payment_method_save_usage;
@@ -1182,27 +1885,29 @@ export class StripePaymentService extends AbstractPaymentService {
     log.info(`Cart and ${webElement} config retrieved.`, {
       cartId: cart.id,
       cartInfo: {
-        amount: amountPlanned.centAmount,
+        // Handed to Stripe Elements, so in Stripe units (SB3-285).
+        amount: toStripeAmount(amountPlanned.centAmount, amountPlanned.currencyCode),
         currency: amountPlanned.currencyCode,
       },
       stripeElementAppearance: appearance,
-      stripeCaptureMethod: stripeCaptureMethod,
+      stripeCaptureMethod: captureMethod,
       webElements: webElement,
       stripeSetupFutureUsage: setupFutureUsage,
       layout: stripeLayout,
       collectBillingAddress: stripeCollectBillingAddress,
       paymentMode,
       stripePaymentFlow: flowType,
-      ...(behaviorRule && { behaviorRuleApplied: true }),
+      ...((behaviorRule || captureRule) && { behaviorRuleApplied: true }),
     });
 
     return {
       cartInfo: {
-        amount: amountPlanned.centAmount,
+        // Handed to Stripe Elements, so in Stripe units (SB3-285).
+        amount: toStripeAmount(amountPlanned.centAmount, amountPlanned.currencyCode),
         currency: amountPlanned.currencyCode,
       },
       appearance,
-      captureMethod: stripeCaptureMethod,
+      captureMethod,
       webElements: webElement,
       setupFutureUsage,
       layout: stripeLayout,
@@ -1227,7 +1932,7 @@ export class StripePaymentService extends AbstractPaymentService {
    * @param {Stripe.Event} event - The Stripe event object to extract data from.
    * @return {ModifyPayment} - An object containing modified payment data.
    */
-  public async processStripeEvent(event: Stripe.Event): Promise<void> {
+  public async processStripeEvent(event: Stripe.Event, target: StripeTarget = DEFAULT_TARGET): Promise<void> {
     log.info('Processing notification', { event: JSON.stringify(event.id) });
     try {
       const updateData = this.stripeEventConverter.convert(event);
@@ -1246,6 +1951,8 @@ export class StripePaymentService extends AbstractPaymentService {
         });
         return;
       }
+
+      if (!(await this.eventAccountMatchesPayment(event, target, updateData.id))) return;
 
       // Ordering + dedup guard for async settlement (crypto: payment_intent.processing;
       // bank transfer: payment_intent.requires_action). Stripe does not guarantee event order
@@ -1266,14 +1973,14 @@ export class StripePaymentService extends AbstractPaymentService {
       ) {
         await this.persistZeroTransactionUpdate(event, updateData);
       } else {
-        await this.persistTransactionUpdates(event, updateData);
+        await this.persistTransactionUpdates(event, updateData, target);
       }
 
       await this.unfreezeCartOnPaymentCancelOrFailed(event, updateData);
 
       if (event.type === StripeEvent.PAYMENT_INTENT__SUCCEEDED) {
         await this.transitionPendingAuthorizationToSuccess(updateData);
-        await this.handlePaymentIntentSucceededFlow(event, updateData);
+        await this.handlePaymentIntentSucceededFlow(event, updateData, target);
       }
     } catch (e) {
       log.error('Error processing notification', { error: redactError(e) });
@@ -1289,10 +1996,59 @@ export class StripePaymentService extends AbstractPaymentService {
       // surfacing it (non-2xx → Stripe retry) is the whole point. It is a distinct type so
       // this does NOT widen the generic succeeded-path catch — unrelated succeeded-path errors still
       // log-and-return as before.
-      if ((ASYNC_PENDING_EVENTS as readonly string[]).includes(event.type) || e instanceof PaidWithoutOrderError) {
+      //
+      // AccountCheckReadError is re-thrown for every event type but payment_intent.partially_funded, for the reason
+      // above: a transient failure kept the account check from reading the payment, so whether the event may write is
+      // unknown, and only a redelivery can settle it.
+      if (
+        (ASYNC_PENDING_EVENTS as readonly string[]).includes(event.type) ||
+        e instanceof PaidWithoutOrderError ||
+        redeliversAccountCheckFailure(e, event.type)
+      ) {
         throw e;
       }
       return;
+    }
+  }
+
+  /**
+   * Whether this event may write to the commercetools payment it names (ADR-029, the webhook account check): in
+   * multi-account mode, the account the event was verified for must be the one recorded on that payment, and no
+   * recorded account is the default account; a recorded value that is not a string belongs to no account, as it does
+   * for every other operation. A mismatch writes nothing and is answered 200, because redelivering it would fail the
+   * same way for days (ADR-020). With the switch off nothing is read.
+   *
+   * A payment that cannot be read because of a transient failure throws AccountCheckReadError, which every caller
+   * lets out so Stripe redelivers, except on payment_intent.partially_funded. A payment that does not exist writes
+   * nothing and is answered 200, with its own line.
+   */
+  private async eventAccountMatchesPayment(event: Stripe.Event, target: StripeTarget, paymentId: string) {
+    if (!getConfig().multiAccountEnabled) return true;
+    const payment = await this.paymentForAccountCheck(event, target, paymentId);
+    if (!payment) return false;
+    return eventMayWriteToPayment(event, target, payment, { paymentId, storeKey: storeKeyOfEvent(event) });
+  }
+
+  /** The payment for the account check; undefined, after its line, when it does not exist. */
+  private async paymentForAccountCheck(
+    event: Stripe.Event,
+    target: StripeTarget,
+    paymentId: string,
+  ): Promise<Payment | undefined> {
+    try {
+      return await this.ctPaymentService.getPayment({ id: paymentId });
+    } catch (error) {
+      const status = statusOfReadError(error);
+      const failure = accountCheckReadFailureOf(error, status);
+      if (failure === 'transient') {
+        log.warn(
+          '[STRIPE_ACCOUNT_CHECK_READ_FAILED] The payment a webhook event names could not be read for the account check. Nothing written; the event is answered non-2xx so Stripe redelivers it, except payment_intent.partially_funded.',
+          accountCheckReadFields(event, target, paymentId, status),
+        );
+        throw new AccountCheckReadError(paymentId, error);
+      }
+      logPaymentNotFoundForAccountCheck(event, target, paymentId, failure, status);
+      return undefined;
     }
   }
 
@@ -1352,8 +2108,12 @@ export class StripePaymentService extends AbstractPaymentService {
    * @param {Stripe.Event} event - The Stripe event being processed.
    * @param {StripeEventUpdatePayment} updateData - Converted event payload for the payment.
    */
-  private async persistTransactionUpdates(event: Stripe.Event, updateData: StripeEventUpdatePayment): Promise<void> {
-    await this.handleMulticaptureIfNeeded(event, updateData);
+  private async persistTransactionUpdates(
+    event: Stripe.Event,
+    updateData: StripeEventUpdatePayment,
+    target: StripeTarget,
+  ): Promise<void> {
+    await this.handleMulticaptureIfNeeded(event, updateData, target);
 
     for (const tx of updateData.transactions) {
       const updatedPayment = await this.ctPaymentService.updatePayment({
@@ -1492,6 +2252,7 @@ export class StripePaymentService extends AbstractPaymentService {
   private async handlePaymentIntentSucceededFlow(
     event: Stripe.Event,
     updateData: StripeEventUpdatePayment,
+    target: StripeTarget,
   ): Promise<void> {
     const ctCart = await this.ctCartService.getCartByPaymentId({ paymentId: updateData.id });
     const paymentIntent = event.data.object as Stripe.PaymentIntent;
@@ -1515,9 +2276,9 @@ export class StripePaymentService extends AbstractPaymentService {
     // created for the current (larger) cart total while only the original amount was actually paid.
     // See business-rules/payment-confirmation.md Rule 2.
     //
-    // Integer comparison in the currency's minor unit, NOT divided by 100: commercetools `centAmount`
-    // already respects the currency's fractionDigits and so does Stripe's `amount`, so this is correct
-    // for USD and for zero-decimal currencies (JPY). `amount_received === amount` additionally rejects
+    // Compared in Stripe units: paidAmountMatchesTotal converts the cart total with toStripeAmount, because
+    // ISK/UGX are whole units in commercetools and two-decimal in Stripe (SB3-285), and MGA the other way round
+    // (SB3-307); for every other currency the two units agree. `amount_received === amount` additionally rejects
     // incomplete settlement (robust against manual/partial capture on other rails); on ACH it always
     // holds at succeeded. A mismatch never creates the order: the Charge/Success transaction was
     // already persisted upstream, so the outcome is a paid-without-order state surfaced for manual
@@ -1552,7 +2313,10 @@ export class StripePaymentService extends AbstractPaymentService {
     const { latest_charge } = paymentIntent;
     let updatedCart: Cart = ctCart;
     try {
-      const charge = await stripeApi().charges.retrieve(latest_charge as string);
+      const charge = await stripeClientFor(target).charges.retrieve(
+        latest_charge as string,
+        ...requestOptionsArgs(target),
+      );
       updatedCart = await this.updateCartAddress(charge, ctCart, { preserveExistingAddress: true });
     } catch (e) {
       log.error(
@@ -1623,14 +2387,14 @@ export class StripePaymentService extends AbstractPaymentService {
     // legitimate paid order is dropped — which is why the pin was made conditional in the first place.
     // Order creation (ADR-020 reconciled with ADR-015). The payment is already captured, so a
     // failure here cannot simply be swallowed — but it also must not poison-retry. A TRANSIENT/retryable
-    // failure (ConcurrentModification/409/429/502/503/ETIMEDOUT/ECONNRESET — the single 409 race
+    // failure (by its status: no answer (0), 409, 429 or any 5xx — SB3-287; the single 409 race
     // createOrderPinned already resolves internally; anything beyond it is genuine contention) is
     // re-thrown as PaidWithoutOrderError so the webhook returns non-2xx and Stripe redelivers. A TERMINAL/
     // deterministic failure (a validation 400, a missing resource — redelivery would fail identically for
     // three days and can disable the shared webhook endpoint) is logged as a visible paid-without-order
     // and returned, mirroring the `return` precedent of the amount/version-pin guards above.
     try {
-      await this.createOrderPinned(updatedCart, updateData.pspReference, paymentIntent);
+      await this.createOrderPinned(updatedCart, updateData.pspReference, paymentIntent, target);
     } catch (e) {
       if (isRetryableCtError(e)) {
         throw this.paidWithoutOrder('create the order', e, updatedCart, updateData, { retrying: true });
@@ -1685,9 +2449,10 @@ export class StripePaymentService extends AbstractPaymentService {
     cart: Cart,
     pspReference: string | undefined,
     paymentIntent: Stripe.PaymentIntent,
+    target: StripeTarget,
   ): Promise<void> {
     try {
-      await this.createOrder({ cart, paymentIntentId: pspReference, expectedVersion: cart.version });
+      await this.createOrder({ cart, paymentIntentId: pspReference, expectedVersion: cart.version, target });
       return;
     } catch (e: unknown) {
       // Classify by the CT error's STRUCTURED fields (code/statusCode), not its human message: a real
@@ -1725,6 +2490,7 @@ export class StripePaymentService extends AbstractPaymentService {
         cart: rereadCart,
         paymentIntentId: pspReference,
         expectedVersion: rereadCart.version,
+        target,
       });
     }
   }
@@ -1774,7 +2540,11 @@ export class StripePaymentService extends AbstractPaymentService {
    * @param {StripeEventUpdatePayment} updateData - The payment update data to modify with multicapture information.
    * @returns {Promise<void>}
    */
-  private async handleMulticaptureIfNeeded(event: Stripe.Event, updateData: StripeEventUpdatePayment): Promise<void> {
+  private async handleMulticaptureIfNeeded(
+    event: Stripe.Event,
+    updateData: StripeEventUpdatePayment,
+    target: StripeTarget,
+  ): Promise<void> {
     if (!event.type.startsWith('payment')) {
       return;
     }
@@ -1788,50 +2558,26 @@ export class StripePaymentService extends AbstractPaymentService {
       return;
     }
 
-    const balanceTransactions = await stripeApi().balanceTransactions.list({
-      source: pi.latest_charge,
-      limit: 10,
-    });
+    const balanceTransactions = await stripeClientFor(target).balanceTransactions.list(
+      {
+        source: pi.latest_charge,
+        limit: 10,
+      },
+      ...requestOptionsArgs(target),
+    );
 
     if (balanceTransactions.data.length > 1) {
       //it is multicapture, so we need to update the transactions
       updateData.transactions.forEach((tx: TransactionData) => {
         tx.interactionId = balanceTransactions.data[0].id;
         tx.amount = {
-          centAmount: balanceTransactions.data[0].amount,
+          centAmount: fromStripeAmount(balanceTransactions.data[0].amount, balanceTransactions.data[0].currency),
           currencyCode: balanceTransactions.data[0].currency.toUpperCase(),
         };
       });
     }
   }
 
-  /**
-   * Process Stripe refund events with support for multiple refunds.
-   * Fetches refund details from Stripe API to get accurate refund amounts and IDs.
-   *
-   * @param {Stripe.Event} event - The Stripe charge.refunded event object.
-   * @return {Promise<void>}
-   */
-  /**
-   * Records a refund that Stripe ultimately rejected, correcting the optimistic Refund/Success that
-   * charge.refunded already wrote.
-   *
-   * WHY THIS EXISTS. `charge.refunded` fires when the Refund object is CREATED. On an instant rail
-   * that is also when it succeeds, so treating creation as success was invisible for cards. On a
-   * delayed rail it is not: measured 2026-08-05, refunding a bank-transfer PaymentIntent returns
-   * `status: 'pending'` and settles later. Until now nothing ever revisited that decision, so a refund
-   * that failed stayed recorded as successful — the merchant sees money returned that never left, and
-   * reconciliation against Stripe disagrees.
-   *
-   * Writes Refund/Failure rather than removing the earlier transaction: commercetools transactions are
-   * append-only, and the pair (Success then Failure, same interactionId) is the honest record of what
-   * happened. Consumers summing refunds MUST account for this — a Failure cancels the Success above it.
-   *
-   * ROUTING. The Refund object does not inherit the PaymentIntent's metadata (measured: `metadata: {}`
-   * on a real refund.updated), so refundPayment now stamps the commercetools payment id onto the refund
-   * at creation. A refund issued from the Stripe Dashboard carries no such stamp and cannot be routed;
-   * it is logged and skipped rather than guessed at.
-   */
   /**
    * Freezes the cart when an async-settlement PaymentIntent goes pending — bank transfer (funding
    * instructions issued) or ACH micro-deposits (debit in flight). Method name kept for a minimal diff;
@@ -1853,7 +2599,7 @@ export class StripePaymentService extends AbstractPaymentService {
    * already has wire instructions in hand, and throwing would only make Stripe redeliver an event
    * whose payment work has already been done.
    */
-  public async freezeCartForBankTransfer(event: Stripe.Event): Promise<void> {
+  public async freezeCartForBankTransfer(event: Stripe.Event, target: StripeTarget = DEFAULT_TARGET): Promise<void> {
     const paymentIntent = event.data.object as Stripe.PaymentIntent;
     const cartId = paymentIntent.metadata?.[METADATA_CART_ID_FIELD];
 
@@ -1865,7 +2611,8 @@ export class StripePaymentService extends AbstractPaymentService {
     }
 
     try {
-      const cart = await this.ctCartService.getCart({ id: cartId });
+      const cart = await this.cartToFreezeFor(event, target, cartId);
+      if (!cart) return;
       if (isCartFrozen(cart)) {
         log.info('Cart already frozen for this async payment — nothing to do.', { ctCartId: cartId });
         return;
@@ -1876,6 +2623,9 @@ export class StripePaymentService extends AbstractPaymentService {
         stripePaymentIntentId: paymentIntent.id,
       });
     } catch (error) {
+      // The account check could not read the payment: redelivered, unlike a failed freeze, except for
+      // payment_intent.partially_funded, which keeps its exclusion from redelivery here as in processStripeEvent.
+      if (redeliversAccountCheckFailure(error, event.type)) throw error;
       log.error('Error freezing cart while awaiting async payment settlement.', {
         error: redactError(error),
         ctCartId: cartId,
@@ -1884,103 +2634,232 @@ export class StripePaymentService extends AbstractPaymentService {
     }
   }
 
-  public async processStripeEventRefundFailed(event: Stripe.Event): Promise<void> {
-    const refund = event.data.object as Stripe.Refund;
-    log.info('Processing failed refund notification', { event: JSON.stringify(event.id) });
+  /**
+   * The cart to freeze, or undefined to freeze nothing. With the switch off, the cart the PaymentIntent's metadata
+   * names, as before. In multi-account mode the cart is the one of the commercetools payment the PaymentIntent names,
+   * once that payment passed the account check, as every other webhook handler finds it; a PaymentIntent whose cart_id
+   * is another cart is a mismatch, since nothing ties that cart to the checked payment and it could be another store's.
+   * A PaymentIntent that names no commercetools payment freezes nothing: there is no account to check.
+   */
+  private async cartToFreezeFor(event: Stripe.Event, target: StripeTarget, cartId: string): Promise<Cart | undefined> {
+    if (!getConfig().multiAccountEnabled) return this.ctCartService.getCart({ id: cartId });
+    const paymentIntent = event.data.object as Stripe.PaymentIntent;
+    const paymentId = paymentIntent.metadata?.[METADATA_PAYMENT_ID_FIELD];
+    if (!paymentId) {
+      log.warn('Async payment pending but the PaymentIntent carries no commercetools payment id — cart not frozen.', {
+        stripePaymentIntentId: paymentIntent.id,
+      });
+      return undefined;
+    }
+    if (!(await this.eventAccountMatchesPayment(event, target, paymentId))) return undefined;
+    const cart = await this.ctCartService.getCartByPaymentId({ paymentId });
+    if (cart.id === cartId) return cart;
+    log.error(
+      '[STRIPE_ACCOUNT_MISMATCH] A webhook event names a cart that is not the cart of the payment it names. Nothing written.',
+      {
+        eventId: event.id,
+        eventType: event.type,
+        paymentId,
+        storeKey: storeKeyOfEvent(event),
+        eventCartId: cartId,
+        paymentCartId: cart.id,
+      },
+    );
+    return undefined;
+  }
+
+  /**
+   * Records one refund in commercetools from refund.created / refund.updated / refund.failed (ADR-034): one Refund
+   * transaction per Stripe refund, keyed by the refund's own `re_` id, carrying that refund's own amount, with a state
+   * that follows the refund (refundTransactionState).
+   *
+   * WHY THE REFUND EVENTS AND NOT charge.refunded. charge.refunded names the charge, not a refund: it carries the
+   * charge's running total (`amount_refunded`) and no refunds sublist, and it fires when a refund is CREATED. Booking
+   * from it wrote the PaymentIntent id and the running total, so the payments SDK matched every later refund of the
+   * charge to the first one and dropped it (KI-060), and a bank-transfer refund read as succeeded while still pending.
+   *
+   * THE REFUND IS READ, NOT TAKEN FROM THE EVENT. Stripe does not order deliveries: a refund.created that arrives after
+   * the refund.updated reporting its success would otherwise move the transaction backwards. Reading the refund's
+   * current status makes every delivery converge on the same state, so redeliveries and duplicates are harmless.
+   *
+   * ROUTING. A refund does not inherit the PaymentIntent's metadata (measured 2026-08-05: `metadata: {}`). refundPayment
+   * stamps the commercetools payment id on the refunds it creates; a refund issued elsewhere (the Stripe Dashboard) is
+   * routed through its PaymentIntent, which this connector stamped at creation. A refund that names neither is not this
+   * connector's and is skipped.
+   *
+   * A failure is rethrown so the delivery is answered non-2xx and Stripe redelivers it (KI-031/KI-002): answering 200
+   * after failing to record a refund would leave commercetools without it for good.
+   */
+  public async processStripeRefundEvent(event: Stripe.Event, target: StripeTarget = DEFAULT_TARGET): Promise<void> {
+    const eventRefund = event.data.object as Stripe.Refund;
+    log.info('Processing refund notification', { eventId: event.id, eventType: event.type, refundId: eventRefund.id });
 
     try {
-      const ctPaymentId = refund.metadata?.[METADATA_PAYMENT_ID_FIELD];
+      const refund = await stripeClientFor(target).refunds.retrieve(
+        eventRefund.id,
+        undefined,
+        requestOptionsFor(target),
+      );
+      const ctPaymentId = await this.ctPaymentIdOfRefund(refund, target);
       if (!ctPaymentId) {
-        // Not an error: a Dashboard-issued refund legitimately has no stamp. Named explicitly so an
-        // operator investigating a missing correction is not left guessing.
-        log.warn('Skipping failed refund: it carries no commercetools payment id in its metadata.', {
+        log.warn('Skipping refund: neither the refund nor its PaymentIntent names a commercetools payment.', {
           refundId: refund.id,
+          stripePaymentIntentId: paymentIntentIdOfRefund(refund),
           status: refund.status,
         });
         return;
       }
+      // Read with the account check's classification in either mode: a payment that does not exist is skipped and the
+      // delivery answered 200. With multi-account off that is the refund of another commercetools project sharing
+      // this Stripe account (the stamp names its payment); throwing would have Stripe redeliver it for three days and
+      // then disable the endpoint. A transient read failure is still thrown, so it is redelivered.
+      const payment = await this.paymentForAccountCheck(event, target, ctPaymentId);
+      if (!payment) return;
+      if (
+        getConfig().multiAccountEnabled &&
+        !eventMayWriteToPayment(event, target, payment, { paymentId: ctPaymentId, storeKey: storeKeyOfEvent(event) })
+      ) {
+        return;
+      }
 
-      await this.ctPaymentService.updatePayment({
-        id: ctPaymentId,
-        transaction: {
-          type: PaymentTransactions.REFUND,
-          state: PaymentStatus.FAILURE,
-          amount: {
-            centAmount: refund.amount,
-            currencyCode: refund.currency.toUpperCase(),
-          },
-          interactionId: refund.id,
-        },
-      });
-
-      log.info('Refund marked as failed in commercetools.', {
-        ctPaymentId,
-        refundId: refund.id,
-        status: refund.status,
-        failureReason: refund.failure_reason,
-      });
+      await this.recordRefund(payment, refund);
     } catch (error) {
-      // Deliberately rethrown, unlike processStripeEventRefunded's swallow. Returning
-      // 200 after failing to write this correction would stop Stripe redelivering it, and the payment
-      // would keep claiming a refund that never happened.
-      log.error('Failed to record a failed refund in commercetools.', {
-        refundId: refund.id,
+      log.error('Failed to record a refund in commercetools.', {
+        eventId: event.id,
+        eventType: event.type,
+        refundId: eventRefund.id,
         error: redactError(error),
       });
       throw error;
     }
   }
 
-  public async processStripeEventRefunded(event: Stripe.Event): Promise<void> {
-    log.info('Processing refund notification', { event: JSON.stringify(event.id) });
+  /**
+   * A refund this payment records as Failure that Stripe still holds as open or paid: the first one found, else
+   * undefined. A Failure transaction whose id Stripe does not know as a refund of this account is skipped: refunds this
+   * connector rejected before June 2025 were recorded with the PaymentIntent's id, and reading them would refuse every
+   * later refund of the payment for good. A refund of another PaymentIntent is skipped too: it cannot pay this payment's
+   * customer. Any other read failure is thrown, so the caller refuses — a retry reads again.
+   *
+   * A refund Stripe already paid is recorded as Success on the way: its success event was lost or is not delivered yet,
+   * and without that write the payment would refuse every later refund for good.
+   */
+  private async refundStillOpenInStripe(payment: Payment, target: StripeTarget): Promise<Stripe.Refund | undefined> {
+    const failed = (payment.transactions ?? []).filter(
+      (tx) => tx.type === PaymentTransactions.REFUND && tx.state === PaymentStatus.FAILURE && tx.interactionId,
+    );
+    for (const tx of failed) {
+      const refund = await this.refundOrUndefined(tx.interactionId as string, target);
+      if (!refund || paymentIntentIdOfRefund(refund) !== payment.interfaceId) continue;
+      if (!['pending', 'requires_action', 'succeeded'].includes(refund.status ?? '')) continue;
+      if (refund.status === 'succeeded') await this.recordPaidRefund(payment, refund);
+      return refund;
+    }
+    return undefined;
+  }
+
+  /** The refund with this id, or undefined when Stripe answers it has none (`resource_missing`); other errors thrown. */
+  private async refundOrUndefined(id: string, target: StripeTarget): Promise<Stripe.Refund | undefined> {
     try {
-      const updateData = this.stripeEventConverter.convert(event);
-      const charge = event.data.object as Stripe.Charge;
-
-      // Fetch refunds for this charge
-      const refunds = await stripeApi().refunds.list({
-        charge: charge.id,
-        created: {
-          gte: charge.created,
-        },
-        limit: 2,
-      });
-
-      const refund = refunds.data[0];
-      if (!refund) {
-        log.warn('No refund found for charge', { chargeId: charge.id });
-        return;
-      }
-
-      // Update the transaction data with refund details
-      updateData.pspReference = refund.id;
-      updateData.transactions.forEach((tx) => {
-        tx.interactionId = refund.id;
-        tx.amount = {
-          centAmount: refund.amount,
-          currencyCode: refund.currency.toUpperCase(),
-        };
-      });
-
-      // Process each transaction
-      for (const tx of updateData.transactions) {
-        const updatedPayment = await this.ctPaymentService.updatePayment({
-          ...updateData,
-          transaction: tx,
+      return await stripeClientFor(target).refunds.retrieve(id, undefined, requestOptionsFor(target));
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== 'resource_missing') {
+        log.error('Could not read a refund recorded as failed; the new refund is refused, nothing was sent.', {
+          interactionId: id,
+          error: redactError(error),
         });
-
-        log.info('Payment updated after processing the refund notification', {
-          paymentId: updatedPayment.id,
-          version: updatedPayment.version,
-          pspReference: updateData.pspReference,
-          paymentMethod: updateData.paymentMethod,
-          transaction: JSON.stringify(tx),
-        });
+        throw error;
       }
-    } catch (e) {
-      log.error('Error processing refund notification', { error: redactError(e) });
+      log.warn('A Failure refund transaction names no refund Stripe knows; not checked.', { interactionId: id });
+      return undefined;
+    }
+  }
+
+  /** Records a refund Stripe paid that commercetools still shows as Failure; a failure to write is only logged. */
+  private async recordPaidRefund(payment: Payment, refund: Stripe.Refund): Promise<void> {
+    try {
+      await this.recordRefund(payment, refund);
+    } catch (error) {
+      log.warn('A refund Stripe paid is still recorded as failed; the refund events will record it.', {
+        paymentId: payment.id,
+        refundId: refund.id,
+        error: redactError(error),
+      });
+    }
+  }
+
+  /**
+   * Writes the refund's transaction: added the first time, its state changed afterwards. The payments SDK matches the
+   * transaction by type and the refund's own id, so each refund is its own transaction and a repeat is a no-op.
+   */
+  private async recordRefund(payment: Payment, refund: Stripe.Refund): Promise<void> {
+    const ctPaymentId = payment.id;
+    const recorded = payment.transactions.find(
+      (tx) => tx.type === PaymentTransactions.REFUND && tx.interactionId === refund.id,
+    );
+    const state = refundTransactionState(refund.status, recorded?.state);
+    if (!state) {
+      log.warn('Refund status not recognised; nothing written.', { refundId: refund.id, status: refund.status });
       return;
     }
+    if (
+      state === PaymentStatus.FAILURE &&
+      recorded?.state === PaymentStatus.FAILURE &&
+      (refund.status === 'pending' || refund.status === 'requires_action')
+    ) {
+      log.warn(
+        'A refund recorded as failed is open again in Stripe: it may still reach the customer. Do not refund again.',
+        {
+          ctPaymentId,
+          refundId: refund.id,
+          status: refund.status,
+        },
+      );
+    }
+    if (state === PaymentStatus.FAILURE && recorded?.state === PaymentStatus.SUCCESS && refund.status !== 'failed') {
+      log.warn('A succeeded refund is no longer with the customer: their bank returned it. Recorded as failed.', {
+        ctPaymentId,
+        refundId: refund.id,
+        status: refund.status,
+      });
+    }
+
+    const updated = await this.ctPaymentService.updatePayment({
+      id: ctPaymentId,
+      transaction: {
+        type: PaymentTransactions.REFUND,
+        state,
+        // Stripe units → commercetools units: ISK/UGX differ (SB3-285, ADR-031).
+        amount: {
+          centAmount: fromStripeAmount(refund.amount, refund.currency),
+          currencyCode: refund.currency.toUpperCase(),
+        },
+        interactionId: refund.id,
+      },
+    });
+
+    log.info('Refund recorded in commercetools.', {
+      ctPaymentId,
+      version: updated.version,
+      refundId: refund.id,
+      status: refund.status,
+      transactionState: state,
+      failureReason: refund.failure_reason ?? undefined,
+    });
+  }
+
+  /** The commercetools payment a refund belongs to: its own stamp, else its PaymentIntent's; undefined when neither. */
+  private async ctPaymentIdOfRefund(refund: Stripe.Refund, target: StripeTarget): Promise<string | undefined> {
+    const stamped = refund.metadata?.[METADATA_PAYMENT_ID_FIELD];
+    if (stamped) return stamped;
+    const paymentIntentId = paymentIntentIdOfRefund(refund);
+    if (!paymentIntentId) return undefined;
+    const paymentIntent = await stripeClientFor(target).paymentIntents.retrieve(
+      paymentIntentId,
+      undefined,
+      requestOptionsFor(target),
+    );
+    return paymentIntent.metadata?.[METADATA_PAYMENT_ID_FIELD] || undefined;
   }
 
   /**
@@ -1990,11 +2869,15 @@ export class StripePaymentService extends AbstractPaymentService {
    * @param {Stripe.Event} event - The Stripe charge.updated event object.
    * @return {Promise<void>}
    */
-  public async processStripeEventMultipleCaptured(event: Stripe.Event): Promise<void> {
+  public async processStripeEventMultipleCaptured(
+    event: Stripe.Event,
+    target: StripeTarget = DEFAULT_TARGET,
+  ): Promise<void> {
     log.info('Processing multicapture notification', { event: JSON.stringify(event.id) });
     try {
       const updateData = this.stripeEventConverter.convert(event);
       const charge = event.data.object as Stripe.Charge;
+      if (updateData.id && !(await this.eventAccountMatchesPayment(event, target, updateData.id))) return;
 
       // Validate charge is captured
       if (charge.captured) {
@@ -2025,7 +2908,7 @@ export class StripePaymentService extends AbstractPaymentService {
       updateData.transactions.forEach((tx) => {
         tx.interactionId = charge.balance_transaction as string;
         tx.amount = {
-          centAmount: incrementalAmount,
+          centAmount: fromStripeAmount(incrementalAmount, charge.currency),
           currencyCode: charge.currency.toUpperCase(),
         };
       });
@@ -2048,6 +2931,8 @@ export class StripePaymentService extends AbstractPaymentService {
       }
     } catch (e) {
       log.error('Error processing multicapture notification', { error: redactError(e) });
+      // The account check could not read the payment: redelivered, unlike this handler's other failures.
+      rethrowIfAccountCheckUnread(e);
       return;
     }
   }
@@ -2058,6 +2943,7 @@ export class StripePaymentService extends AbstractPaymentService {
     paymentIntentId,
     paymentState,
     expectedVersion,
+    target = DEFAULT_TARGET,
   }: CreateOrderProps): Promise<void> {
     const order = await createOrderFromCart(cart, paymentState, expectedVersion);
     log.info('Order created successfully', {
@@ -2070,11 +2956,18 @@ export class StripePaymentService extends AbstractPaymentService {
       Uncomment this line for testing purposes when using Stripe Test Clock.
       await new Promise((resolve) => setTimeout(resolve, 5000));
       */
+    const metadata = { [METADATA_ORDER_ID_FIELD]: order.id };
     if (paymentIntentId && paymentIntentId.startsWith('pi_')) {
-      await stripeApi().paymentIntents.update(
+      await stripeClientFor(target).paymentIntents.update(
         paymentIntentId,
-        { metadata: { [METADATA_ORDER_ID_FIELD]: order.id } },
-        { idempotencyKey: crypto.randomUUID() },
+        { metadata },
+        requestOptionsFor(target, {
+          idempotencyKey: idempotencyKey(
+            'payment-intent-metadata',
+            [paymentIntentId, paramsDigest(metadata)],
+            target.account,
+          ),
+        }),
       );
     }
     /* If using Stripe Test Clock, wait for 9 seconds to allow clock advancement in test environments.
@@ -2084,10 +2977,16 @@ export class StripePaymentService extends AbstractPaymentService {
       */
 
     if (subscriptionId) {
-      await stripeApi().subscriptions.update(
+      await stripeClientFor(target).subscriptions.update(
         subscriptionId,
-        { metadata: { [METADATA_ORDER_ID_FIELD]: order.id } },
-        { idempotencyKey: crypto.randomUUID() },
+        { metadata },
+        requestOptionsFor(target, {
+          idempotencyKey: idempotencyKey(
+            'subscription-metadata',
+            [subscriptionId, paramsDigest(metadata)],
+            target.account,
+          ),
+        }),
       );
     }
   }

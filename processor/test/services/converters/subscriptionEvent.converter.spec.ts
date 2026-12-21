@@ -299,7 +299,7 @@ describe('subscriptionEvent.converter', () => {
     });
   });
 
-  test('convert a charge.refunded event', () => {
+  test('convert a charge.refunded event: no transaction, refunds are recorded from the refund events (ADR-034)', () => {
     const mockCharge = {
       id: 'ch_test123',
       amount: 1000,
@@ -330,25 +330,7 @@ describe('subscriptionEvent.converter', () => {
 
     const result = converter.convert(mockEvent, mockInvoice, isPaymentChargePending, mockPayment);
 
-    expect(result.transactions).toHaveLength(2);
-    expect(result.transactions[0]).toEqual({
-      type: 'Refund',
-      state: 'Success',
-      amount: {
-        centAmount: 500,
-        currencyCode: 'USD',
-      },
-      interactionId: 'in_test123',
-    });
-    expect(result.transactions[1]).toEqual({
-      type: 'Chargeback',
-      state: 'Success',
-      amount: {
-        centAmount: 500,
-        currencyCode: 'USD',
-      },
-      interactionId: 'in_test123',
-    });
+    expect(result.transactions).toEqual([]);
   });
 
   test('convert a charge.refunded event with missing charge data', () => {
@@ -379,9 +361,7 @@ describe('subscriptionEvent.converter', () => {
 
     const result = converter.convert(mockEvent, mockInvoice, isPaymentChargePending, mockPayment);
 
-    expect(result.transactions).toHaveLength(2);
-    expect(result.transactions[0].amount.centAmount).toBe(undefined); // amount_refunded is undefined
-    expect(result.transactions[1].amount.centAmount).toBe(undefined); // amount_refunded is undefined
+    expect(result.transactions).toEqual([]);
   });
 
   test('convert an unsupported event type should throw error', () => {

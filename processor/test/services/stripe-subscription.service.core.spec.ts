@@ -4,10 +4,12 @@ jest.mock('stripe', () => ({
 }));
 
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
-import { Errorx } from '@commercetools/connect-payments-sdk';
+import { ErrorInvalidOperation, Errorx } from '@commercetools/connect-payments-sdk';
 import { Cart, CartDiscount, CustomLineItem } from '@commercetools/platform-sdk';
 import { StripeSubscriptionService } from '../../src/services/stripe-subscription.service';
 import { CtPaymentCreationService } from '../../src/services/ct-payment-creation.service';
+import { StripePaymentService } from '../../src/services/stripe-payment.service';
+import { DefaultPaymentService } from '@commercetools/connect-payments-sdk/dist/commercetools/services/ct-payment.service';
 import { paymentSDK } from '../../src/payment-sdk';
 import {
   mockGetCartResult,
@@ -434,6 +436,11 @@ describe('stripe-subscription.service.core', () => {
         id: 'customer-1',
         custom: { fields: { [stripeCustomerIdFieldName]: 'cus_123' } },
       } as never);
+      // SB3-250: the stored customer is checked in Stripe before it is used.
+      (Stripe.prototype.customers.retrieve as jest.Mock).mockResolvedValue({
+        id: 'cus_123',
+        metadata: { ct_customer_id: 'customer-1' },
+      } as never);
       (paymentSDK.ctCartService as unknown as { getPaymentAmount: unknown }).getPaymentAmount = jest.fn(() =>
         Promise.resolve({ centAmount: 953, currencyCode: 'USD', fractionDigits: 2 }),
       );
@@ -464,6 +471,33 @@ describe('stripe-subscription.service.core', () => {
         expect.anything(),
       );
     });
+
+    // SB3-250: the shopper wrote a victim's cus_ into their own stripeConnector_stripeCustomerId (manage_my_profile).
+    // The subscription must not be created on the victim's Stripe customer, and no client secret comes back.
+    it.each([
+      ['createSubscription', () => stripeSubscriptionService.createSubscription()],
+      ['createSetupIntent', () => stripeSubscriptionService.createSetupIntent()],
+    ])(
+      '%s: a shopper-written victim Stripe customer is refused before any Stripe object is created (SB3-250)',
+      async (_, create) => {
+        jest.spyOn(CartClient, 'getCartExpanded').mockResolvedValue(baseCaseCart());
+        jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue({
+          id: 'other-ct-id',
+          custom: { fields: { [stripeCustomerIdFieldName]: 'cus_Victim' } },
+        } as never);
+        (Stripe.prototype.customers.retrieve as jest.Mock).mockResolvedValue({
+          id: 'cus_Victim',
+          metadata: { ct_customer_id: 'victim-ct-id' },
+        } as never);
+
+        await expect(create()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+        expect(Stripe.prototype.customers.retrieve).toHaveBeenCalledWith('cus_Victim');
+        expect(Stripe.prototype.subscriptions.create).not.toHaveBeenCalled();
+        expect(Stripe.prototype.setupIntents.create).not.toHaveBeenCalled();
+        expect(Stripe.prototype.customers.create).not.toHaveBeenCalled();
+      },
+    );
 
     // The base case reaches Stripe with the code's coupon (not just "not refused"): getStripeCoupons, the
     // second place the rule runs, translates it too.
@@ -530,6 +564,52 @@ describe('stripe-subscription.service.core', () => {
       expect(result).toHaveProperty('cartId');
       expect(spiedPrepareSubscriptionDataMock).toHaveBeenCalled();
       expect(spiedSaveSubscriptionIdMock).toHaveBeenCalled();
+    });
+
+    // SB3-250, AC-4 challenge-required control. What the connector can observe of a challenge-required card is
+    // only this: creation returns the first invoice's client secret and writes nothing else — the PaymentIntent stays
+    // `requires_action` in the browser until the cardholder completes the challenge, Stripe sends no invoice.paid,
+    // so no Charge Success and no order exist (no webhook handler runs). With a shopper-written victim id the case
+    // has nothing left to observe server-side: layer 1 refuses before the subscription and its PaymentIntent exist
+    // (see "a shopper-written victim Stripe customer is refused before any Stripe object is created" above), whatever
+    // the card would have required.
+    test("challenge-required first invoice (owner's own customer): client secret returned, no Charge, no order", async () => {
+      setupMockConfig({
+        projectKey: 'test-project-key',
+        stripeCollectBillingAddress: 'auto',
+        stripeSecretKey: 'sk_test_123',
+        subscriptionPaymentHandling: 'createOrder',
+      });
+      jest.spyOn(StripeSubscriptionService.prototype, 'prepareSubscriptionData').mockResolvedValue({
+        cart: mockGetSubscriptionCartWithVariant(1),
+        stripeCustomerId: 'cus_123',
+        subscriptionParams: { customer: 'cus_123' },
+        billingAddress: undefined,
+        merchantReturnUrl: 'http://example.com',
+        lineItemAmount: { centAmount: 1000, currencyCode: 'USD', fractionDigits: 2 },
+        amountPlanned: { centAmount: 1000, currencyCode: 'USD', fractionDigits: 2 },
+        priceId: 'price_123',
+        shippingPriceId: undefined,
+      } as unknown as BasicSubscriptionData);
+      jest.spyOn(Stripe.prototype.subscriptions, 'create').mockResolvedValue({
+        id: 'sub_3ds',
+        status: 'incomplete',
+        latest_invoice: {
+          id: 'in_3ds',
+          status: 'open',
+          confirmation_secret: { client_secret: 'pi_3ds_secret_challenge', type: 'payment_intent' },
+        },
+      } as unknown as Stripe.Response<Stripe.Subscription>);
+      jest.spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation').mockResolvedValue('payment_ref_3ds');
+      jest.spyOn(StripeSubscriptionService.prototype, 'saveSubscriptionId').mockResolvedValue();
+      const updatePayment = jest.spyOn(DefaultPaymentService.prototype, 'updatePayment');
+      const createOrder = jest.spyOn(StripePaymentService.prototype, 'createOrder');
+
+      const result = await stripeSubscriptionService.createSubscription();
+
+      expect(result).toMatchObject({ subscriptionId: 'sub_3ds', clientSecret: 'pi_3ds_secret_challenge' });
+      expect(updatePayment).not.toHaveBeenCalled();
+      expect(createOrder).not.toHaveBeenCalled();
     });
 
     // Wiring test. The drift guard reads the cart total back off the subscription's metadata, so if
@@ -636,6 +716,20 @@ describe('stripe-subscription.service.core', () => {
       } as Stripe.Response<Stripe.Subscription>);
       jest.spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation').mockResolvedValue('payment_ref_123');
       jest.spyOn(StripeSubscriptionService.prototype, 'saveSubscriptionId').mockResolvedValue();
+      // SB3-284: the cart reservation is exercised in stripe-subscription.service.concurrency.spec.ts;
+      // here it is granted so these tests keep testing what they name.
+      jest
+        .spyOn(
+          StripeSubscriptionService.prototype as unknown as { reserveSubscriptionCreation: () => unknown },
+          'reserveSubscriptionCreation',
+        )
+        .mockImplementation((async (cart: { version: number }) => ({
+          outcome: 'won',
+          cart,
+          marker: 'reserved:0:0:test',
+          keyVersion: cart.version,
+          tookOver: false,
+        })) as never);
 
       await create();
       return createSpy;

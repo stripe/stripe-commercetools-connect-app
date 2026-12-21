@@ -1,5 +1,8 @@
-import { Cart } from '@commercetools/connect-payments-sdk';
+import { Cart, ErrorInvalidOperation } from '@commercetools/connect-payments-sdk';
 import type { EuBankTransferCountry } from '../mappers/bank-transfer-mapper';
+import { getConfig } from '../config/config';
+import { log } from '../libs/logger';
+import { ConfigurationSnapshot, loadConfiguration } from './credentials/configuration-store';
 
 /**
  * A single rule applied when a cart matches a discriminator key.
@@ -60,7 +63,9 @@ export interface PaymentBehaviorRule {
    * ES, IT or PT has no valid value in the four-country list, so deriving it would silently misroute
    * most of the eurozone. It is explicit merchant config or it is Stripe's default.
    *
-   * Resolved through resolveTrustedPaymentBehavior ONLY. Choosing which of the merchant's bank
+   * Resolved ONLY from merchant-controlled cart data — through extractTrustedDiscriminator with
+   * multi-account mode off, and through the trusted half of resolveCartBehavior (store key, then
+   * `cart.country`, never the billing country) with it on (KI-046). Choosing which of the merchant's bank
    * accounts a shopper wires money to is the exact case extractCountry's docblock names as never
    * acceptable from shopper-typed data. Canonical (trimmed, uppercased, membership-checked) at
    * startup, so consumers compare literals without re-normalizing.
@@ -82,7 +87,7 @@ export interface PaymentBehaviorConfig {
  * The @commercetools/connect-payments-sdk Cart type does not expose the store field, but the
  * platform-sdk Cart may carry it. This interface narrows safely without `any`.
  */
-interface CartWithStore extends Cart {
+export interface CartWithStore extends Cart {
   store?: { typeId: 'store'; key: string };
 }
 
@@ -90,8 +95,8 @@ interface CartWithStore extends Cart {
  * Extracts the country used as the resolver discriminator. Exactly TWO rule fields resolve through
  * here, and the body below explains why only that category may:
  *   - `captureMethod` and `setupFutureUsage` — the BOUNDED-CHOICE category, accepted.
- * `flowType` and `euBankTransferCountry` resolve through extractTrustedDiscriminator instead, and
- * have no consumer in this function by design.
+ * `flowType` and `euBankTransferCountry` are resolved ONLY from merchant-controlled cart data instead
+ * (see extractTrustedDiscriminator), and have no consumer in this function by design.
  * Before adding a third consumer here, establish which of the two categories it belongs to; if the
  * field names a destination or a counterparty, it is not this one.
  *
@@ -129,17 +134,22 @@ interface CartWithStore extends Cart {
  * mistake that put flowType on the wrong side until KI-046. See KI-048.
  *
  * So: anything that names a destination must read `cart.country` ONLY, never this function. That is
- * `euBankTransferCountry`, which resolves through extractTrustedDiscriminator — not a rule for future
- * fields but a description of the current call sites. Otherwise a shopper could choose the country of
- * the bank account they are told to wire money to by typing a billing country.
+ * `euBankTransferCountry`, resolved ONLY from merchant-controlled cart data — through
+ * extractTrustedDiscriminator with multi-account mode off, and through the trusted half of
+ * resolveCartBehavior (store key, then `cart.country`, never the billing country) with it on (KI-046).
+ * That is not a rule for future fields but a description of the current call sites. Otherwise a
+ * shopper could choose the country of the bank account they are told to wire money to by typing a
+ * billing country.
  *
  * THE RETRACTED CATEGORY — `flowType`. An earlier version of this comment placed it here, as allowed
  * to resolve through this function, on the reasoning that it "moves no money, enables no payment rail,
  * and chooses no destination for funds". **That was wrong and is retracted.** It assessed flowType
  * against what it does to the initialization flow, and missed that the same commit wired it to
  * `applyPiFirstOverride`, which strips `setup_future_usage` from the PaymentIntent. flowType changes
- * PaymentIntent parameters, so it belongs in the financially-directive category, and it now resolves
- * through `extractTrustedDiscriminator` instead. See KI-046.
+ * PaymentIntent parameters, so it belongs in the financially-directive category, and it is now resolved
+ * ONLY from merchant-controlled cart data — through extractTrustedDiscriminator with multi-account mode
+ * off, and through the trusted half of resolveCartBehavior (store key, then `cart.country`, never the
+ * billing country) with it on (KI-046).
  *
  * DIVERGENCE FROM CHECKOUT — deliberate, not an infidelity in the port.
  * checkout's extractDiscriminator also falls back to `cart.shippingAddress.country`. This
@@ -159,8 +169,10 @@ export const extractCountry = (cart: Cart): string | undefined =>
  *
  * SHOPPER-REACHABLE. Because extractCountry falls back to the billing country, a shopper on a cart
  * with no `cart.country` can influence which rule matches. Only use this for fields where that is
- * acceptable — see extractCountry's two categories. For anything that changes PaymentIntent
- * parameters, use extractTrustedDiscriminator.
+ * acceptable — see extractCountry's two categories. Anything that changes PaymentIntent parameters is
+ * resolved ONLY from merchant-controlled cart data — through extractTrustedDiscriminator with
+ * multi-account mode off, and through the trusted half of resolveCartBehavior (store key, then
+ * `cart.country`, never the billing country) with it on (KI-046).
  */
 export const extractDiscriminator = (cart: Cart): string | undefined =>
   extractCountry(cart) ?? (cart as CartWithStore).store?.key ?? undefined;
@@ -172,7 +184,10 @@ export const extractDiscriminator = (cart: Cart): string | undefined =>
  * typed by the shopper. So a rule selected through this function was selected by the merchant's own
  * data, which is the precondition for letting a rule change PaymentIntent parameters.
  *
- * Use this for every financially-directive field. Both that exist resolve through here:
+ * Use this for every financially-directive field. Both that exist are resolved ONLY from
+ * merchant-controlled cart data — through extractTrustedDiscriminator with multi-account mode off, and
+ * through the trusted half of resolveCartBehavior (store key, then `cart.country`, never the billing
+ * country) with it on (KI-046):
  *   - `flowType` — drives applyPiFirstOverride, which discards setup_future_usage.
  *   - `euBankTransferCountry` — chooses which of the merchant's bank accounts a shopper wires to.
  * Do not widen it "for consistency" with extractDiscriminator — the asymmetry IS the point.
@@ -235,4 +250,68 @@ export const resolveTrustedPaymentBehavior = (
   }
 
   return undefined;
+};
+
+/** A rule that matched a cart, and the key it matched under, for the logs. */
+export type BehaviorMatch = { rule: PaymentBehaviorRule; key: string };
+
+/**
+ * The two rules a purchase reads. `bounded` sets captureMethod and setupFutureUsage, which a shopper-typed billing
+ * country may select (KI-048); `trusted` sets flowType and euBankTransferCountry, which only merchant-controlled cart
+ * data may select (KI-046). Undefined: no rule matched, so every field takes its environment default.
+ */
+export type CartBehavior = { bounded?: BehaviorMatch; trusted?: BehaviorMatch };
+
+const hasRule = (map: PaymentBehaviorConfig, key: string | undefined): key is string =>
+  key !== undefined && Object.prototype.hasOwnProperty.call(map, key);
+
+/**
+ * The rules document's lookup (ADR-029): the cart's store, then its country; the first match wins. A field the
+ * matched rule leaves out takes the environment default and is never filled from the next match. Two namespaces,
+ * so a store key equal to a country code never matches the other.
+ */
+const firstMatch = (
+  rules: ConfigurationSnapshot['rules'],
+  storeKey: string | undefined,
+  country: string | undefined,
+): BehaviorMatch | undefined => {
+  if (hasRule(rules.stores, storeKey)) return { rule: rules.stores[storeKey], key: `stores["${storeKey}"]` };
+  if (hasRule(rules.countries, country)) return { rule: rules.countries[country], key: `countries["${country}"]` };
+  return undefined;
+};
+
+const matchOf = (rule: PaymentBehaviorRule | undefined, key: string | undefined): BehaviorMatch | undefined =>
+  rule && key !== undefined ? { rule, key } : undefined;
+
+/**
+ * The rules a purchase from this cart is made with. One home per mode (ADR-029): with multi-account mode off,
+ * STRIPE_PAYMENT_BEHAVIOR_RULES, resolved exactly as before; with it on, the rules document only. With it on and no
+ * valid version of the rules document, the purchase is refused rather than made with the environment defaults,
+ * which could silently change when a payment is captured; the request can be tried again once the document is valid.
+ * Only purchases read rules: an operation on an existing Payment never calls this, so it is never refused by it.
+ */
+export const resolveCartBehavior = async (cart: Cart): Promise<CartBehavior> => {
+  const { multiAccountEnabled, stripePaymentBehaviorRules } = getConfig();
+  if (!multiAccountEnabled) {
+    return {
+      bounded: matchOf(resolvePaymentBehavior(stripePaymentBehaviorRules, cart), extractDiscriminator(cart)),
+      trusted: matchOf(
+        resolveTrustedPaymentBehavior(stripePaymentBehaviorRules, cart),
+        extractTrustedDiscriminator(cart),
+      ),
+    };
+  }
+  const snapshot = await loadConfiguration();
+  const storeKey = (cart as CartWithStore).store?.key;
+  if (snapshot.rulesInForce !== true) {
+    log.error(
+      '[STRIPE_RULES_UNAVAILABLE] The rules document has no valid version, so the payment settings of this cart are unknown. Refused; never made with the environment defaults instead.',
+      { ctCartId: cart.id, storeKey: storeKey ?? null },
+    );
+    throw new ErrorInvalidOperation('This cart cannot be paid: its payment settings cannot be read.');
+  }
+  return {
+    bounded: firstMatch(snapshot.rules, storeKey, extractCountry(cart)),
+    trusted: firstMatch(snapshot.rules, storeKey, cart.country ?? undefined),
+  };
 };

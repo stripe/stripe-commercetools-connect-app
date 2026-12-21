@@ -196,7 +196,10 @@ export class MockPaymentEnabler implements PaymentEnabler {
     configEnvResponse: ConfigResponseSchemaDTO,
   ): Promise<Stripe | null> {
     try {
-      const sdk = await loadStripe(configEnvResponse.publishableKey);
+      // A connected account of a platform: Stripe.js acts on it with the platform's key, as the processor does.
+      const sdk = await (configEnvResponse.stripeAccount
+        ? loadStripe(configEnvResponse.publishableKey, { stripeAccount: configEnvResponse.stripeAccount })
+        : loadStripe(configEnvResponse.publishableKey));
       if (!sdk) throw new Error("Failed to load Stripe SDK.");
       return sdk;
     } catch (error) {
@@ -232,7 +235,8 @@ export class MockPaymentEnabler implements PaymentEnabler {
    * flowType is read from the RAW processor response, never from mergeConfiguration's output.
    * mergeConfiguration exists to let a frontend stripeConfig override presentation (appearance,
    * layout, collectBillingAddress). flowType is not presentation: the processor resolves it from
-   * merchant configuration via resolveTrustedPaymentBehavior precisely so a shopper cannot select it.
+   * merchant configuration through the trusted half of its rules (resolveCartBehavior) precisely so a shopper
+   * cannot select it.
    * Reading the raw response keeps that true by construction if someone later widens
    * mergeConfiguration, rather than relying on nobody widening it.
    */

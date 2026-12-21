@@ -59,6 +59,9 @@ describe('stripe-subscription.service.payment', () => {
   beforeEach(async () => {
     jest.setTimeout(10000);
     jest.resetAllMocks();
+    // SB3-250: the customer-ownership guard of invoice.paid has its own spec (customer-ownership); these tests
+    // are about what comes after it, so the paying Stripe customer is the cart's customer here.
+    jest.spyOn(StripeSubscriptionService.prototype as never, 'paidByOwner').mockResolvedValue(true as never);
 
     jest.spyOn(SubscriptionEventConverter.prototype, 'convert').mockReturnValue({
       id: 'payment_123',
@@ -185,6 +188,19 @@ describe('stripe-subscription.service.payment', () => {
       const spiedHandleCtPaymentCreationMock = jest
         .spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation')
         .mockResolvedValue('ref_123');
+      // SB3-284: the cart reservation is covered by the concurrency spec; granted here.
+      jest
+        .spyOn(
+          StripeSubscriptionService.prototype as unknown as { reserveSubscriptionCreation: () => unknown },
+          'reserveSubscriptionCreation',
+        )
+        .mockImplementation((async (cart: { version: number }) => ({
+          outcome: 'won',
+          cart,
+          marker: 'reserved:0:0:test',
+          keyVersion: cart.version,
+          tookOver: false,
+        })) as never);
 
       const result = await stripeSubscriptionService.createSubscriptionFromSetupIntent('setup_intent_123');
       expect(result).toStrictEqual(mockSubscription);
@@ -225,7 +241,7 @@ describe('stripe-subscription.service.payment', () => {
 
       await stripeSubscriptionService.processSubscriptionEventPaid(mockEvent);
 
-      expect(spiedGetStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id);
+      expect(spiedGetStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id, {});
       expect(spiedGetPaymentMock).toHaveBeenCalled();
       expect(spiedFindPaymentsByInterfaceIdMock).toHaveBeenCalled();
       expect(spiedHasTransactionInStateMock).toHaveBeenCalledWith({
@@ -595,7 +611,7 @@ describe('stripe-subscription.service.payment', () => {
 
       await stripeSubscriptionService.processSubscriptionEventFailed(mockEvent);
 
-      expect(spiedGetStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id);
+      expect(spiedGetStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id, {});
       expect(spiedGetPaymentMock).toHaveBeenCalled();
       expect(spiedFindPaymentsByInterfaceIdMock).toHaveBeenCalled();
       expect(spiedHasTransactionInStateMock).toHaveBeenCalledWith({
@@ -1158,6 +1174,8 @@ describe('stripe-subscription.service.payment', () => {
       jest.spyOn(DefaultPaymentService.prototype, 'hasTransactionInState').mockReturnValue(false);
       jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue(mockPayment__subscription_success);
 
+      // No CT payment recorded yet for this invoice's PaymentIntent (the at-least-once guard proceeds).
+      jest.spyOn(DefaultPaymentService.prototype, 'findPaymentsByInterfaceId').mockResolvedValue([]);
       jest.spyOn(paymentSDK.ctCartService, 'getCart').mockResolvedValue(mockCart as any);
       jest.spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation').mockResolvedValue('new_payment_123');
       jest.spyOn(StripePaymentService.prototype, 'updateCartAddress').mockResolvedValue(mockCart as any);

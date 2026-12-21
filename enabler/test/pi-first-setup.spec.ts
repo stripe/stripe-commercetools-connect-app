@@ -266,3 +266,23 @@ describe('_Setup — flowType is diagnostic, never a discriminator', () => {
     },
   );
 });
+
+// SB3-208: Stripe.js acts on the account the processor names, and loads exactly as before when it names none.
+describe('_Setup — the account Stripe.js loads on', () => {
+  async function setupWith(configEnv: Record<string, unknown>): Promise<void> {
+    getConfigData.mockResolvedValue([buildCartInfo(), configEnv] as never);
+    await new MockPaymentEnabler(buildOptions()).setupData;
+  }
+
+  it('no stripeAccount (a standalone set, the default account): loadStripe with the key as its only argument', async () => {
+    await setupWith(CONFIG_ENV);
+
+    expect(jest.mocked(loadStripe).mock.calls).toEqual([['pk_test_123']]);
+  });
+
+  it('a connected account of a platform set: loadStripe with the key and { stripeAccount }', async () => {
+    await setupWith({ ...CONFIG_ENV, stripeAccount: 'acct_1' });
+
+    expect(jest.mocked(loadStripe).mock.calls).toEqual([['pk_test_123', { stripeAccount: 'acct_1' }]]);
+  });
+});

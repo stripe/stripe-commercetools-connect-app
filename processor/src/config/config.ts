@@ -7,6 +7,31 @@ export type PaymentFeatures = Stripe.CustomerSessionCreateParams.Components.Paym
 
 export type SubscriptionPaymentHandling = 'createOrder' | 'addPaymentToOrder';
 
+/** A master key for the credential sets: its version id (v1, v2, …) and its 32 raw bytes. ADR-029. */
+export type CredentialsMasterKey = { kid: string; key: Buffer };
+
+/**
+ * Where a behavior rule comes from, so one validator serves both homes of the per-store rules: the
+ * STRIPE_PAYMENT_BEHAVIOR_RULES variable in single-account mode and the rules document in multi-account mode.
+ */
+export type RuleSource = {
+  /** Names the rule in every message, e.g. STRIPE_PAYMENT_BEHAVIOR_RULES["DE"]. */
+  prefix: string;
+  report: (message: string) => void;
+  /** Leads every message: '[config]' for the variable. */
+  tag: string;
+  /** Closes the messages that say what happens next: 'Startup continues.' for the variable. */
+  continues: string;
+};
+
+// console.error rather than the logger: the variable is read at module load, before the logger exists.
+const environmentRuleSource = (key: string): RuleSource => ({
+  prefix: `STRIPE_PAYMENT_BEHAVIOR_RULES["${key}"]`,
+  report: (message) => console.error(message),
+  tag: '[config]',
+  continues: 'Startup continues.',
+});
+
 /** Accepted values for a rule's captureMethod, matching the CaptureMethod type exactly. */
 const RULE_CAPTURE_METHODS: readonly string[] = ['automatic', 'automatic_async', 'manual'];
 
@@ -128,19 +153,19 @@ const canonicalizeRuleValue = (
  * set matters more than usual there: a deployment carrying the old config is otherwise given new
  * behavior with no indication that a field it still sets stopped meaning anything.
  */
-const reportInactiveField = (prefix: string, field: string): void => {
+const reportInactiveField = (source: RuleSource, field: string): void => {
   if (RULE_FIELDS_IGNORED_HERE.includes(field)) {
-    console.error(
-      `[config] ${prefix}.${field} has no effect as a per-rule override in this connector and is ignored. ` +
+    source.report(
+      `${source.tag} ${source.prefix}.${field} has no effect as a per-rule override in this connector and is ignored. ` +
         `The field itself IS supported here, globally — set STRIPE_COLLECT_BILLING_ADDRESS instead.`,
     );
     return;
   }
-  console.error(
-    `[config] ${prefix} has unknown field '${field}'. Supported: flowType, captureMethod, ` +
+  source.report(
+    `${source.tag} ${source.prefix} has unknown field '${field}'. Supported: flowType, captureMethod, ` +
       `setupFutureUsage, euBankTransferCountry. ` +
       `Accepted but ignored here: ${RULE_FIELDS_IGNORED_HERE.join(', ')}. ` +
-      `Ignoring this field. Startup continues.`,
+      `Ignoring this field. ${source.continues}`,
   );
 };
 
@@ -165,24 +190,24 @@ const reportInactiveField = (prefix: string, field: string): void => {
  * rule at once, which silently changes capture timing in every configured market rather than costing one
  * setting. checkout draws the line in the same place, so the two connectors agree on it.
  *
- * console.error rather than the logger: this runs at module load, before the logger exists.
+ * Every message goes through `source`: the environment variable reports to console.error at module load,
+ * the rules document of multi-account mode to the logger, each with its own name, tag and closing phrase.
  */
-const validateBehaviorRule = (key: string, rule: Record<string, unknown>): PaymentBehaviorRule => {
-  const prefix = `STRIPE_PAYMENT_BEHAVIOR_RULES["${key}"]`;
+export const validateBehaviorRule = (source: RuleSource, rule: Record<string, unknown>): PaymentBehaviorRule => {
   const validated: PaymentBehaviorRule = {};
 
   /** Reports an unusable field and leaves it unset, so the flat env var default applies. */
   const drop = (field: string, expected: string, value: unknown): void => {
-    console.error(
-      `[config] ${prefix}.${field} ${expected} Got: ${JSON.stringify(value)}. ` +
-        `Ignoring this field — it falls back to the default. Startup continues.`,
+    source.report(
+      `${source.tag} ${source.prefix}.${field} ${expected} Got: ${JSON.stringify(value)}. ` +
+        `Ignoring this field — it falls back to the default. ${source.continues}`,
     );
   };
 
   for (const [field, value] of Object.entries(rule)) {
     const spec: RuleFieldSpec | undefined = RULE_FIELD_SPECS[field as keyof PaymentBehaviorRule];
     if (!spec) {
-      reportInactiveField(prefix, field);
+      reportInactiveField(source, field);
       continue;
     }
     const canonical = canonicalizeRuleValue(value, spec, (expected) => drop(field, expected, value));
@@ -204,11 +229,11 @@ const validateBehaviorRule = (key: string, rule: Record<string, unknown>): Payme
     validated.flowType === 'pi_first' &&
     (validated.setupFutureUsage === 'off_session' || validated.setupFutureUsage === 'on_session')
   ) {
-    console.error(
-      `[config] ${prefix} sets both flowType 'pi_first' and setupFutureUsage ` +
+    source.report(
+      `${source.tag} ${source.prefix} sets both flowType 'pi_first' and setupFutureUsage ` +
         `'${validated.setupFutureUsage}'. pi_first always discards setup_future_usage from the ` +
         `PaymentIntent, so this mandate would never take effect. Ignoring setupFutureUsage for this rule. ` +
-        `Startup continues.`,
+        `${source.continues}`,
     );
     delete validated.setupFutureUsage;
   }
@@ -236,7 +261,8 @@ const validateBehaviorRule = (key: string, rule: Record<string, unknown>): Payme
  * startup validation. With a silent {}, malformed JSON would drop every per-country rule without
  * a trace and fall every cart back to the flat STRIPE_CAPTURE_METHOD (default 'automatic'): a
  * country configured 'manual' would begin capturing funds at authorization and nothing would
- * report it. Fail hard at boot instead.
+ * report it. With multi-account mode off, fail hard at boot instead; with it on, the variable is ignored and never
+ * parsed.
  */
 const getPaymentBehaviorConfig = (): PaymentBehaviorConfig | undefined => {
   // trim() so a whitespace-only value from the CT Connect config UI reads as "not configured"
@@ -244,6 +270,16 @@ const getPaymentBehaviorConfig = (): PaymentBehaviorConfig | undefined => {
   // checkout does not trim; this divergence is benign and strictly safer.
   const raw = process.env.STRIPE_PAYMENT_BEHAVIOR_RULES?.trim();
   if (!raw) return undefined;
+  // One home per mode (ADR-029): with multi-account mode on, per-store rules live only in the rules document. The
+  // variable is reported so a merchant is never left believing it took effect, and is not parsed: a value with no
+  // effect must not be able to stop a deploy.
+  if (multiAccountEnabled) {
+    console.error(
+      '[config] STRIPE_PAYMENT_BEHAVIOR_RULES is set, but STRIPE_MULTI_ACCOUNT_ENABLED is true: per-store rules are ' +
+        'read only from the rules document of the stripe-connector container, so this variable is ignored. Startup continues.',
+    );
+    return undefined;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -269,7 +305,7 @@ const getPaymentBehaviorConfig = (): PaymentBehaviorConfig | undefined => {
           JSON.stringify(value),
       );
     }
-    validated[key] = validateBehaviorRule(key, value as Record<string, unknown>);
+    validated[key] = validateBehaviorRule(environmentRuleSource(key), value as Record<string, unknown>);
   }
   return validated;
 };
@@ -280,6 +316,72 @@ const getSavedPaymentConfig = (): PaymentFeatures => {
     //default values disabled {"payment_method_save":"disabled"}
     ...(config ? parseJSON<PaymentFeatures>(config) : null),
   };
+};
+
+/**
+ * STRIPE_MULTI_ACCOUNT_ENABLED: 'true' or 'false'; blank reads as 'false'. Any other value ABORTS, unlike the
+ * payment-behavior values (ADR-012): off charges every store in the default Stripe account; on charges each
+ * store in the account its routing entry names and refuses a store with no entry unless the routing document's
+ * default-account option is on. A value whose intent is unknown has no safe reading. ADR-029.
+ */
+const getMultiAccountEnabled = (): boolean => {
+  const raw = process.env.STRIPE_MULTI_ACCOUNT_ENABLED?.trim();
+  if (!raw || raw === 'false') return false;
+  if (raw === 'true') return true;
+  throw new Error(
+    `STRIPE_MULTI_ACCOUNT_ENABLED must be 'true' or 'false' (case-sensitive). Got: ${JSON.stringify(raw)}. Startup aborted.`,
+  );
+};
+
+/**
+ * STRIPE_CREDENTIALS_MASTER_KEY: comma-separated `v<n>:<base64 of 32 bytes>` entries. The first encrypts and
+ * every entry decrypts, so a rotation lists the new key first and keeps the old one until every secret is
+ * re-encrypted. Missing or malformed ABORTS: a literal default would encrypt every Stripe secret with a
+ * constant visible in this file. Messages name an entry's position, never its value. ADR-029.
+ */
+const parseCredentialsMasterKeys = (): CredentialsMasterKey[] => {
+  const raw = process.env.STRIPE_CREDENTIALS_MASTER_KEY?.trim();
+  if (!raw) {
+    throw new Error(
+      `STRIPE_MULTI_ACCOUNT_ENABLED is 'true' but STRIPE_CREDENTIALS_MASTER_KEY is not set. Startup aborted.`,
+    );
+  }
+  const keys = raw.split(',').map((entry, index): CredentialsMasterKey => {
+    // Spaces around the version and the key are ignored: `v1: <key>` is how the value is usually pasted.
+    const [kid = '', encoded = '', ...rest] = entry.split(':').map((part) => part.trim());
+    const key = Buffer.from(encoded, 'base64');
+    // Buffer.from skips characters that are not base64, so only a value that encodes back to itself is accepted.
+    if (rest.length > 0 || !/^v[1-9][0-9]*$/.test(kid) || key.length !== 32 || key.toString('base64') !== encoded) {
+      throw new Error(
+        `STRIPE_CREDENTIALS_MASTER_KEY entry ${index + 1} must be v<number>:<base64 of 32 bytes>. Startup aborted.`,
+      );
+    }
+    return { kid, key };
+  });
+  if (new Set(keys.map(({ kid }) => kid)).size !== keys.length) {
+    throw new Error('STRIPE_CREDENTIALS_MASTER_KEY lists the same key version twice. Startup aborted.');
+  }
+  return keys;
+};
+
+const multiAccountEnabled = getMultiAccountEnabled();
+
+// Parsed at load, so a missing or malformed key still stops startup, post-deploy and pre-undeploy. Kept out of
+// `config`: that object is imported everywhere and can end up serialized or logged; the raw key bytes must not.
+const credentialsMasterKeys: readonly CredentialsMasterKey[] | undefined = multiAccountEnabled
+  ? Object.freeze(parseCredentialsMasterKeys())
+  : undefined;
+
+/**
+ * The master keys of the credential sets, the first of which encrypts (ADR-029). Only the credential store
+ * (src/services/credentials/) reads them; config.spec.ts fails if anything else imports this.
+ * Throws with the switch off, when nothing may read the credential store.
+ */
+export const getCredentialsMasterKeys = (): readonly CredentialsMasterKey[] => {
+  if (!credentialsMasterKeys) {
+    throw new Error('Multi-account mode is off: the credentials master keys are not loaded.');
+  }
+  return credentialsMasterKeys;
 };
 
 export const config = {
@@ -338,17 +440,24 @@ export const config = {
   subscriptionPriceSyncEnabled: process.env.STRIPE_SUBSCRIPTION_PRICE_SYNC_ENABLED === 'true' || false,
 
   /**
-   * Enable multicapture and multirefund support for Stripe payments
-   * When enabled, allows:
-   * - Multiple partial captures on a single payment (multicapture)
-   * - Multiple refunds to be processed on a single charge (multirefund)
+   * Enable multicapture support for Stripe payments: multiple partial captures on a single payment.
+   * Refunds, one or several, are recorded whatever this setting (ADR-034).
    *
-   * Default: false (disabled) - Merchants must opt-in to enable these advanced features
+   * Default: false (disabled) - Merchants must opt-in
    * Note: This feature requires multicapture to be enabled in your Stripe account
    *
    * Environment variable: STRIPE_ENABLE_MULTI_OPERATIONS
    */
   stripeEnableMultiOperations: process.env.STRIPE_ENABLE_MULTI_OPERATIONS === 'true' || false,
+
+  /**
+   * Multi-account mode (ADR-029). Off, the default, keeps the one Stripe account configured by the STRIPE_*
+   * variables above, exactly as before, and reads neither the master key nor any Custom Object.
+   * The master keys themselves are not here: see getCredentialsMasterKeys.
+   *
+   * Environment variables: STRIPE_MULTI_ACCOUNT_ENABLED, STRIPE_CREDENTIALS_MASTER_KEY. Change requires redeployment.
+   */
+  multiAccountEnabled,
 
   /**
    * Controls the Stripe Elements initialization strategy.
@@ -368,10 +477,14 @@ export const config = {
    *
    *   1. ORPHANS AND THE FROZEN CART. Moving PaymentIntent creation to mount means merely OPENING the
    *      payment page creates a PaymentIntent, creates a commercetools Payment, and freezes the cart.
-   *      paymentIntents.create has no deterministic idempotency key and handleCtPaymentCreation always
-   *      creates a new CT Payment, so any re-instantiation of the enabler orphans the previous pair.
-   *      There is no unfreeze-on-abandonment path, and a storefront that clears a non-Active cart will
-   *      empty the shopper's basket when they return. See KI-044.
+   *      Since ADR-030 the creation key derives from the cart, its ended attempts and the request, and
+   *      keepOrCreateCtPayment reuses the cart's payment when Stripe replays the PaymentIntent, so a
+   *      remount of an unchanged cart within 24 hours reuses the pair. A remount after the cart changed
+   *      (another total, another request) or after 24 hours, or one whose cart payments cannot all be
+   *      read (random key), still creates a new pair and orphans the previous one; two first mounts at
+   *      the same moment can still both create (ADR-030, residual c). There is no unfreeze-on-abandonment
+   *      path, and a storefront that clears a non-Active cart will empty the shopper's basket when they
+   *      return. See KI-044.
    *
    *   2. UNDERPAYMENT WINDOW. The confirm path validates the PaymentIntent amount against
    *      ctPayment.amountPlanned — a snapshot taken when the PaymentIntent was created — never against
@@ -440,7 +553,8 @@ export const config = {
   /**
    * Per-cart payment behavior overrides, keyed by cart country or CT store key.
    * Contains exceptions only — the flat env vars above are always the default, and there is no
-   * wildcard key. Malformed JSON aborts startup (see getPaymentBehaviorConfig).
+   * wildcard key. With multi-account mode off, malformed JSON aborts startup; with it on, the variable is ignored,
+   * reported and read as undefined (see getPaymentBehaviorConfig).
    *
    * Environment variable: STRIPE_PAYMENT_BEHAVIOR_RULES
    * Example: {"DE":{"captureMethod":"automatic","euBankTransferCountry":"DE"},"MX":{"captureMethod":"manual"}}

@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globa
 import { StripeSubscriptionService } from '../../src/services/stripe-subscription.service';
 import { CtPaymentCreationService } from '../../src/services/ct-payment-creation.service';
 import { paymentSDK } from '../../src/payment-sdk';
-import { mockGetSubscriptionCartWithVariant } from '../utils/mock-cart-data';
+import { customLineItem, lineItem, mockGetSubscriptionCartWithVariant, shippingInfo } from '../utils/mock-cart-data';
+import * as CartClient from '../../src/services/commerce-tools/cart-client';
+import * as PriceClient from '../../src/services/commerce-tools/price-client';
+import { CustomLineItem, LineItem, Product } from '@commercetools/platform-sdk';
 import { lineItemStripeSubscriptionIdField } from '../../src/custom-types/custom-types';
 import Stripe from 'stripe';
 import { Cart } from '@commercetools/connect-payments-sdk';
@@ -44,6 +47,7 @@ jest.mock('../../src/services/commerce-tools/cart-client', () => ({
   getCartExpanded: jest.fn(() => Promise.resolve(mockGetSubscriptionCartWithVariant(1))),
   freezeCart: jest.fn(() => Promise.resolve()),
   updateCartById: jest.fn(() => Promise.resolve()),
+  createCartWithProduct: jest.fn(),
 }));
 
 interface FlexibleConfig {
@@ -133,6 +137,20 @@ describe('stripe-subscription.service idempotency (SB3-226)', () => {
     jest.spyOn(StripeSubscriptionService.prototype, 'saveSubscriptionId').mockResolvedValue();
     // No one-time items — keep the create payload simple and avoid extra Stripe calls.
     jest.spyOn(StripeSubscriptionService.prototype, 'getAllLineItemPrices').mockResolvedValue([]);
+    // SB3-284: the cart reservation is exercised in stripe-subscription.service.concurrency.spec.ts;
+    // here it is granted so these tests keep testing what they name.
+    jest
+      .spyOn(
+        StripeSubscriptionService.prototype as unknown as { reserveSubscriptionCreation: () => unknown },
+        'reserveSubscriptionCreation',
+      )
+      .mockImplementation((async (cart: { version: number }) => ({
+        outcome: 'won',
+        cart,
+        marker: 'reserved:0:0:test',
+        keyVersion: cart.version,
+        tookOver: false,
+      })) as never);
   });
 
   afterEach(() => {
@@ -306,7 +324,8 @@ describe('stripe-subscription.service idempotency (SB3-226)', () => {
       } as Stripe.Response<Stripe.SetupIntent>);
     });
 
-    test('same cart + setup intent produces a deterministic key including the setup intent id', async () => {
+    // SB3-284: the key is cart + version only; the SetupIntent id is no longer part of it.
+    test('same cart + setup intent produces a deterministic cart+version key', async () => {
       const cart = mockGetSubscriptionCartWithVariant(1);
       jest
         .spyOn(StripeSubscriptionService.prototype, 'prepareSubscriptionData')
@@ -320,12 +339,12 @@ describe('stripe-subscription.service idempotency (SB3-226)', () => {
       await service.createSubscriptionFromSetupIntent('setup_intent_123');
       await service.createSubscriptionFromSetupIntent('setup_intent_123');
 
-      const expectedKey = `subscription-${cart.id}-${cart.version}-setup_intent_123`;
+      const expectedKey = `subscription-${cart.id}-${cart.version}`;
       expect((createSpy.mock.calls[0][1] as Stripe.RequestOptions).idempotencyKey).toBe(expectedKey);
       expect((createSpy.mock.calls[1][1] as Stripe.RequestOptions).idempotencyKey).toBe(expectedKey);
     });
 
-    test('a different setup intent id yields a different key for the same cart', async () => {
+    test('a different setup intent id yields the SAME key for the same cart version (SB3-284)', async () => {
       const cart = mockGetSubscriptionCartWithVariant(1);
       jest
         .spyOn(StripeSubscriptionService.prototype, 'prepareSubscriptionData')
@@ -341,9 +360,8 @@ describe('stripe-subscription.service idempotency (SB3-226)', () => {
 
       const keyA = (createSpy.mock.calls[0][1] as Stripe.RequestOptions).idempotencyKey;
       const keyB = (createSpy.mock.calls[1][1] as Stripe.RequestOptions).idempotencyKey;
-      expect(keyA).toBe(`subscription-${cart.id}-${cart.version}-seti_a`);
-      expect(keyB).toBe(`subscription-${cart.id}-${cart.version}-seti_b`);
-      expect(keyA).not.toBe(keyB);
+      expect(keyA).toBe(`subscription-${cart.id}-${cart.version}`);
+      expect(keyB).toBe(keyA);
     });
 
     test('pre-create guard: existing subscription id short-circuits create and reconciles', async () => {
@@ -605,6 +623,337 @@ describe('stripe-subscription.service idempotency (SB3-226)', () => {
       await expect(service.createSubscriptionFromSetupIntent('setup_intent_123')).rejects.toBeDefined();
 
       expect(saveSpy).toHaveBeenCalledWith(cart, 'sub_fresh_si');
+    });
+  });
+});
+
+/**
+ * SB3-208 (ADR-030): every subscription, catalog and price-sync write carries a key derived from what
+ * it acts on, instead of a random one.
+ */
+describe('stripe-subscription.service derived idempotency keys (SB3-208)', () => {
+  const opts = {
+    ctCartService: paymentSDK.ctCartService,
+    ctPaymentService: paymentSDK.ctPaymentService,
+    ctOrderService: paymentSDK.ctOrderService,
+  };
+  const service = new StripeSubscriptionService(opts);
+  // Private methods are exercised directly: each is the one place its Stripe write is made.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const internals = service as any;
+
+  const HEX32 = '[0-9a-f]{32}';
+  const keyOf = (mock: { mock: { calls: unknown[][] } }, call = 0, argument = 2) =>
+    (mock.mock.calls[call][argument] as Stripe.RequestOptions).idempotencyKey;
+
+  const stripePrice = (overrides: Partial<Stripe.Price>) =>
+    ({
+      id: 'price_old',
+      active: true,
+      unit_amount: 150000,
+      currency: 'usd',
+      nickname: 'Monthly',
+      ...overrides,
+    }) as Stripe.Price;
+  const searchResult = <T>(data: T[]) => ({ data }) as unknown as Stripe.Response<Stripe.ApiSearchResult<T>>;
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+    Stripe.prototype.prices = {
+      search: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+    } as unknown as Stripe.PricesResource;
+    Stripe.prototype.products = {
+      search: jest.fn(),
+      create: jest.fn(),
+    } as unknown as Stripe.ProductsResource;
+    Stripe.prototype.subscriptions = {
+      retrieve: jest.fn(),
+      update: jest.fn(),
+      cancel: jest.fn(),
+    } as unknown as Stripe.SubscriptionsResource;
+    Stripe.prototype.setupIntents = { create: jest.fn() } as unknown as Stripe.SetupIntentsResource;
+    setupMockConfig(baseConfig);
+    jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('subscription', () => {
+    test('SetupIntent creation keys on the cart, its version and a digest of the request', async () => {
+      const cart = mockGetSubscriptionCartWithVariant(1);
+      const create = jest.spyOn(Stripe.prototype.setupIntents, 'create').mockResolvedValue({
+        id: 'seti_1',
+        client_secret: 'seti_1_secret',
+      } as Stripe.Response<Stripe.SetupIntent>);
+
+      await service.createStripeSetupIntent({ stripeCustomerId: 'cus_1', cart });
+      await service.createStripeSetupIntent({ stripeCustomerId: 'cus_1', cart });
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^setup-intent-${cart.id}-${cart.version}-${HEX32}$`));
+      expect(keyOf(create, 1, 1)).toBe(keyOf(create, 0, 1));
+    });
+
+    test('cancel keys on the subscription', async () => {
+      const cancel = jest
+        .spyOn(Stripe.prototype.subscriptions, 'cancel')
+        .mockResolvedValue({ id: 'sub_1', status: 'canceled' } as Stripe.Response<Stripe.Subscription>);
+
+      await service.cancelSubscription({ customerId: 'cust_1', subscriptionId: 'sub_1' });
+
+      expect(cancel).toHaveBeenCalledWith(
+        'sub_1',
+        { invoice_now: false, prorate: true },
+        { idempotencyKey: 'subscription-cancel-sub_1' },
+      );
+    });
+
+    test('update keys on the subscription, the price it moves from and a digest of the request', async () => {
+      const cart = mockGetSubscriptionCartWithVariant(1);
+      jest.spyOn(Stripe.prototype.subscriptions, 'retrieve').mockResolvedValue({
+        id: 'sub_1',
+        items: { data: [{ id: 'si_1', price: { id: 'price_current', unit_amount: 500 }, quantity: 1 }] },
+      } as unknown as Stripe.Response<Stripe.Subscription>);
+      jest.spyOn(PriceClient, 'getProductById').mockResolvedValue({
+        id: 'product_1',
+        masterData: { current: { masterVariant: { id: 1, attributes: [] }, variants: [] } },
+      } as unknown as Product);
+      jest.spyOn(PriceClient, 'getPriceFromProduct').mockReturnValue({
+        centAmount: 700,
+        currencyCode: 'USD',
+        fractionDigits: 2,
+      });
+      jest.mocked(CartClient.createCartWithProduct).mockResolvedValue(cart);
+      jest.spyOn(StripeSubscriptionService.prototype, 'getCreateSubscriptionPriceId').mockResolvedValue('price_new');
+      const update = jest
+        .spyOn(Stripe.prototype.subscriptions, 'update')
+        .mockResolvedValue({ id: 'sub_1' } as Stripe.Response<Stripe.Subscription>);
+
+      await service.updateSubscription({
+        customerId: 'cust_1',
+        subscriptionId: 'sub_1',
+        newSubscriptionVariantId: 'product_1',
+        newSubscriptionPriceId: 'ct_price_1',
+        newSubscriptionVariantPosition: 1,
+      });
+
+      expect(keyOf(update)).toMatch(new RegExp(`^subscription-update-sub_1-price_current-${HEX32}$`));
+    });
+
+    test('patch uses the key the caller sends', async () => {
+      const update = jest
+        .spyOn(Stripe.prototype.subscriptions, 'update')
+        .mockResolvedValue({ id: 'sub_1' } as Stripe.Response<Stripe.Subscription>);
+
+      await service.patchSubscription({
+        customerId: 'cust_1',
+        subscriptionId: 'sub_1',
+        params: { pause_collection: { behavior: 'void' } },
+        options: { idempotencyKey: 'caller-key-1' },
+      });
+
+      expect(update).toHaveBeenCalledWith(
+        'sub_1',
+        { pause_collection: { behavior: 'void' } },
+        { idempotencyKey: 'caller-key-1' },
+      );
+    });
+
+    test('patch without a caller key sends a fresh key each time, so a repeated change is never replayed', async () => {
+      const update = jest
+        .spyOn(Stripe.prototype.subscriptions, 'update')
+        .mockResolvedValue({ id: 'sub_1' } as Stripe.Response<Stripe.Subscription>);
+
+      // pause -> resume -> pause: the second pause starts from the same state as the first. A derived key would be
+      // the same for both and Stripe would replay the first response, leaving the subscription resumed.
+      for (const params of [{ pause_collection: { behavior: 'void' } }, { pause_collection: null }]) {
+        await service.patchSubscription({ customerId: 'cust_1', subscriptionId: 'sub_1', params });
+      }
+      await service.patchSubscription({
+        customerId: 'cust_1',
+        subscriptionId: 'sub_1',
+        params: { pause_collection: { behavior: 'void' } },
+      });
+
+      const keys = [0, 1, 2].map((call) => keyOf(update, call));
+      keys.forEach((key) => expect(key).toMatch(/^[0-9a-f-]{36}$/));
+      expect(new Set(keys).size).toBe(3);
+    });
+  });
+
+  describe('catalog', () => {
+    test('product creation keys on the commercetools product or shipping method and a digest', async () => {
+      const create = jest
+        .spyOn(Stripe.prototype.products, 'create')
+        .mockResolvedValue({ id: 'prod_1' } as Stripe.Response<Stripe.Product>);
+
+      await service.createStripeProduct({ product: lineItem });
+      await service.createStripeProduct({ shipping: shippingInfo });
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^product-product-id-1-${HEX32}$`));
+      expect(keyOf(create, 1, 1)).toMatch(new RegExp(`^product-shipping-method-id-${HEX32}$`));
+    });
+
+    test('custom line item product keys on the slug; a 256-character slug is hashed to at most 255 characters', async () => {
+      jest.spyOn(Stripe.prototype.products, 'search').mockResolvedValue(searchResult<Stripe.Product>([]));
+      const create = jest
+        .spyOn(Stripe.prototype.products, 'create')
+        .mockResolvedValue({ id: 'prod_1' } as Stripe.Response<Stripe.Product>);
+
+      await internals.getStripeProductForCustomLineItem({ ...customLineItem, slug: 'setup-fee' } as CustomLineItem);
+      await internals.getStripeProductForCustomLineItem({ ...customLineItem, slug: 's'.repeat(256) } as CustomLineItem);
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^custom-line-item-product-setup-fee-${HEX32}$`));
+      expect(keyOf(create, 1, 1)).toMatch(/^custom-line-item-product-[0-9a-f]{64}$/);
+      expect(keyOf(create, 1, 1)!.length).toBeLessThanOrEqual(255);
+    });
+
+    test('a line item price created with no predecessor carries "none"', async () => {
+      jest.spyOn(Stripe.prototype.prices, 'search').mockResolvedValue(searchResult<Stripe.Price>([]));
+      jest.spyOn(StripeSubscriptionService.prototype, 'getStripeProduct').mockResolvedValue('prod_1');
+      const create = jest
+        .spyOn(Stripe.prototype.prices, 'create')
+        .mockResolvedValue({ id: 'price_new' } as Stripe.Response<Stripe.Price>);
+
+      await internals.getLineItemPriceId(lineItem as LineItem);
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^price-price-id-1-none-${HEX32}$`));
+    });
+
+    test('a line item price created after deactivating one carries that price id', async () => {
+      jest
+        .spyOn(Stripe.prototype.prices, 'search')
+        .mockResolvedValue(searchResult([stripePrice({ id: 'price_old', unit_amount: 1 })]));
+      jest.spyOn(StripeSubscriptionService.prototype, 'getStripeProduct').mockResolvedValue('prod_1');
+      const create = jest
+        .spyOn(Stripe.prototype.prices, 'create')
+        .mockResolvedValue({ id: 'price_new' } as Stripe.Response<Stripe.Price>);
+
+      await internals.getLineItemPriceId(lineItem as LineItem);
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^price-price-id-1-price_old-${HEX32}$`));
+    });
+
+    test('a subscription price created after deactivating one carries that price id, and "none" without one', async () => {
+      const cart = mockGetSubscriptionCartWithVariant(1);
+      const amount = { centAmount: 999, currencyCode: 'USD', fractionDigits: 2 };
+      const search = jest.spyOn(Stripe.prototype.prices, 'search');
+      jest.spyOn(StripeSubscriptionService.prototype, 'getStripeProduct').mockResolvedValue('prod_1');
+      const create = jest
+        .spyOn(Stripe.prototype.prices, 'create')
+        .mockResolvedValue({ id: 'price_new' } as Stripe.Response<Stripe.Price>);
+
+      search.mockResolvedValueOnce(searchResult([stripePrice({ id: 'price_old', unit_amount: 1 })]));
+      await service.getCreateSubscriptionPriceId(cart, amount);
+      search.mockResolvedValueOnce(searchResult<Stripe.Price>([]));
+      await service.getCreateSubscriptionPriceId(cart, amount);
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^price-price-id-1-price_old-${HEX32}$`));
+      expect(keyOf(create, 1, 1)).toMatch(new RegExp(`^price-price-id-1-none-${HEX32}$`));
+    });
+
+    test('a shipping price that replaces an inactive one carries its id', async () => {
+      const cart = mockGetSubscriptionCartWithVariant(1);
+      jest
+        .spyOn(Stripe.prototype.prices, 'search')
+        .mockResolvedValue(searchResult([stripePrice({ id: 'price_inactive', active: false })]));
+      jest.spyOn(StripeSubscriptionService.prototype, 'getStripeProduct').mockResolvedValue('prod_1');
+      const create = jest
+        .spyOn(Stripe.prototype.prices, 'create')
+        .mockResolvedValue({ id: 'price_new' } as Stripe.Response<Stripe.Price>);
+
+      await service.getSubscriptionShippingPriceId(cart);
+
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^shipping-price-shipping-method-id-price_inactive-${HEX32}$`));
+    });
+
+    test('deactivation keys on the price and a digest; another nickname gives another key', async () => {
+      const update = jest.spyOn(Stripe.prototype.prices, 'update');
+
+      await service.disableStripePrice(stripePrice({ nickname: 'Monthly' }), lineItem as LineItem);
+      await service.disableStripePrice(stripePrice({ nickname: 'Monthly' }), lineItem as LineItem);
+      await service.disableStripePrice(stripePrice({ nickname: 'Yearly' }), lineItem as LineItem);
+
+      expect(keyOf(update, 0)).toMatch(new RegExp(`^price-deactivate-price_old-${HEX32}$`));
+      expect(keyOf(update, 1)).toBe(keyOf(update, 0));
+      expect(keyOf(update, 2)).not.toBe(keyOf(update, 0));
+    });
+  });
+
+  describe('price sync', () => {
+    const subscription = {
+      id: 'sub_1',
+      items: {
+        data: [
+          {
+            id: 'si_1',
+            quantity: 1,
+            price: { id: 'price_current', recurring: { interval: 'month', interval_count: 1 }, nickname: 'Monthly' },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription;
+
+    test('the price it creates stamps the commercetools price id and keys on the product and a digest', async () => {
+      jest.spyOn(Stripe.prototype.prices, 'search').mockResolvedValue(searchResult<Stripe.Price>([]));
+      jest
+        .spyOn(Stripe.prototype.products, 'search')
+        .mockResolvedValue(searchResult([{ id: 'prod_1' } as Stripe.Product]));
+      const create = jest
+        .spyOn(Stripe.prototype.prices, 'create')
+        .mockResolvedValue({ id: 'price_new' } as Stripe.Response<Stripe.Price>);
+      const ctPrice = { centAmount: 1200, currencyCode: 'USD', fractionDigits: 2, priceId: 'ct-price-1' };
+
+      await internals.getOrCreateStripePriceForProduct('ct-product-1', ctPrice, subscription);
+      await internals.getOrCreateStripePriceForProduct('ct-product-1', ctPrice, subscription);
+
+      const params = create.mock.calls[0][0] as Stripe.PriceCreateParams;
+      expect(params.metadata).toEqual({ ct_variant_sku: 'ct-product-1', ct_price_id: 'ct-price-1' });
+      expect(keyOf(create, 0, 1)).toMatch(new RegExp(`^price-sync-price-ct-product-1-${HEX32}$`));
+      expect(keyOf(create, 1, 1)).toBe(keyOf(create, 0, 1));
+    });
+
+    test('the subscription price change keys on the subscription and the price it moves from', async () => {
+      const update = jest.spyOn(Stripe.prototype.subscriptions, 'update');
+
+      await internals.updateSubscriptionPrice('sub_1', subscription.items.data[0], 'price_new');
+
+      expect(keyOf(update)).toMatch(new RegExp(`^subscription-price-sub_1-price_current-${HEX32}$`));
+    });
+
+    test('the renewal price change keys on the subscription and the price it moves from', async () => {
+      const cart = mockGetSubscriptionCartWithVariant(1);
+      jest.mocked(CartClient.updateCartById).mockResolvedValue(cart);
+      jest.mocked(CartClient.getCartExpanded).mockResolvedValue(cart);
+      jest.spyOn(StripeSubscriptionService.prototype, 'getCreateSubscriptionPriceId').mockResolvedValue('price_new');
+      const update = jest.spyOn(Stripe.prototype.subscriptions, 'update');
+      const renewing = {
+        ...subscription,
+        items: {
+          data: [{ ...subscription.items.data[0], price: { id: 'price_current', unit_amount: 1, currency: 'usd' } }],
+        },
+      } as unknown as Stripe.Subscription;
+
+      await internals.updateSubscriptionPriceIfNeeded(cart, renewing);
+
+      expect(keyOf(update)).toMatch(new RegExp(`^subscription-price-sub_1-price_current-${HEX32}$`));
+    });
+  });
+
+  describe('metadata', () => {
+    test('the subscription metadata write keys on the subscription and the value written', async () => {
+      const update = jest.spyOn(Stripe.prototype.subscriptions, 'update');
+
+      await service.updateSubscriptionMetadata({ subscriptionId: 'sub_1', ctPaymentId: 'ct-payment-1' });
+      await service.updateSubscriptionMetadata({ subscriptionId: 'sub_1', ctPaymentId: 'ct-payment-1' });
+      await service.updateSubscriptionMetadata({ subscriptionId: 'sub_1', ctPaymentId: 'ct-payment-2' });
+
+      expect(keyOf(update, 0)).toMatch(new RegExp(`^subscription-metadata-sub_1-${HEX32}$`));
+      expect(keyOf(update, 1)).toBe(keyOf(update, 0));
+      expect(keyOf(update, 2)).not.toBe(keyOf(update, 0));
     });
   });
 });

@@ -1134,4 +1134,41 @@ describe('StripeShippingService', () => {
       expect(ShippingClient.updateShippingRate).not.toHaveBeenCalled();
     });
   });
+
+  // SB3-307 (R-161): the enabler sets the wallet total to the sum of these lines, and the PaymentIntent is one
+  // round-up of the cart total. In MGA the lines must be distributed so they add up to exactly that amount.
+  describe('getCartLineItems — MGA with a fraction of an ariary (SB3-307)', () => {
+    test('two fractional lines and shipping add up to the charged total', async () => {
+      const mga = (centAmount: number) => ({
+        type: 'centPrecision' as const,
+        currencyCode: 'MGA',
+        centAmount,
+        fractionDigits: 2,
+      });
+      const base = mockGetCartResult();
+      const cart = {
+        ...base,
+        lineItems: [
+          { ...base.lineItems[0], totalPrice: mga(84915) },
+          { ...base.lineItems[0], id: 'line-2', totalPrice: mga(84915) },
+        ],
+        totalPrice: mga(269880),
+        taxedPrice: undefined,
+        shippingInfo: {
+          shippingMethodName: 'Standard',
+          price: mga(100050),
+          shippingRate: { price: mga(100050), tiers: [] },
+          shippingMethodState: 'MatchesCart' as const,
+          shippingMethod: { id: 'sm-1', typeId: 'shipping-method' as const },
+        },
+      } as unknown as Cart;
+      jest.spyOn(mockCtCartService, 'getCart').mockResolvedValue(cart);
+      jest.spyOn(ShippingClient, 'updateShippingRate').mockResolvedValue(cart);
+
+      const result = await stripeShippingService.updateShippingRate({ id: 'sm-1' });
+
+      const total = (result.lineItems ?? []).reduce((sum, line) => sum + line.amount, 0);
+      expect(total).toBe(2699);
+    });
+  });
 });

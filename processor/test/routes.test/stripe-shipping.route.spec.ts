@@ -12,6 +12,10 @@ import { stripeShippingRoute } from '../../src/routes/stripe-shipping.route';
 import { StripeShippingService } from '../../src/services/stripe-shipping.service';
 import { appLogger } from '../../src/payment-sdk';
 import * as Logger from '../../src/libs/logger/index';
+import { CartBoundSessionHook } from '../../src/libs/fastify/hooks/cart-bound-session.hook';
+
+// No request context here; the real hook, through the real plugins, is covered by test/server/cart-bound-session.wiring.spec.ts.
+const noopCartBoundSessionHook = { authenticate: () => async () => undefined } as unknown as CartBoundSessionHook;
 
 jest.mock('../../src/services/stripe-shipping.service');
 jest.mock('../../src/libs/logger/index');
@@ -40,6 +44,7 @@ describe('Stripe Shipping Routes', () => {
     await fastifyApp.register(stripeShippingRoute, {
       shippingMethodsService: spiedShippingMethodsService,
       sessionHeaderAuthHook: spiedSessionHeaderAuthenticationHook,
+      cartBoundSessionHook: noopCartBoundSessionHook,
     });
   });
 

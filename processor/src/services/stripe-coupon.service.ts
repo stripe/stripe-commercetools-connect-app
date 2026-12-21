@@ -1,11 +1,10 @@
 import Stripe from 'stripe';
 import { DiscountCode, DiscountCodeInfo, Cart } from '@commercetools/platform-sdk';
 import { Errorx } from '@commercetools/connect-payments-sdk';
-import { stripeApi } from '../clients/stripe.client';
+import { DEFAULT_TARGET, requestOptionsArgs, stripeClientFor, StripeTarget } from './credentials/account-resolver';
 import { convertDateToUnixTimestamp, getLocalizedString, redactError } from '../utils';
+import { toStripeAmount } from '../stripe-amount';
 import { log } from '../libs/logger';
-
-const stripe = stripeApi();
 
 export class StripeCouponService {
   /**
@@ -21,8 +20,14 @@ export class StripeCouponService {
    * commercetools already reports the outcome: anything it stopped carries
    * `ApplicationStoppedByPreviousDiscount`, which never reaches this loop. Every code that does reach
    * it is one commercetools put into the cart total, so every one of them is translated.
+   *
+   * Coupons live per Stripe account: each one is read and created in the account of the purchase (`target`), with the
+   * same id, the commercetools discount code id, in every account.
    */
-  public async getStripeCoupons(cart: Cart): Promise<Stripe.SubscriptionCreateParams.Discount[] | undefined> {
+  public async getStripeCoupons(
+    cart: Cart,
+    target: StripeTarget = DEFAULT_TARGET,
+  ): Promise<Stripe.SubscriptionCreateParams.Discount[] | undefined> {
     if (!cart.discountCodes.length) {
       return undefined;
     }
@@ -54,11 +59,11 @@ export class StripeCouponService {
       // prepareSubscriptionData's assertion. This is the single authority on which codes translate (ADR-018,
       // ADR-026); "skip" (not applied) is handled above by appliesToCart, "refuse" (not representable) here.
       if (!this.translatesToWholeInvoiceCoupon(code, cart)) {
-        const target = discountCode.cartDiscounts[0]?.obj?.target?.type ?? 'unknown';
+        const discountTarget = discountCode.cartDiscounts[0]?.obj?.target?.type ?? 'unknown';
         log.warn('Subscription creation rejected: a discount code does not target the cart total.', {
           ctCartId: cart.id,
           ctDiscountCodeId: code.discountCode.id,
-          discountTarget: target,
+          discountTarget,
         });
         throw StripeCouponService.unsupportedSubscriptionDiscountError('unsupported-code-target');
       }
@@ -66,9 +71,9 @@ export class StripeCouponService {
       // The Stripe coupon id is the CT discount code id. Only a discount whose scope is the whole first invoice
       // reaches here — a total-price code, or the single-line relative code of `translatesToWholeInvoiceCoupon`
       // (refused above and in prepareSubscriptionData otherwise) — so an invoice-wide coupon reproduces it.
-      const stripeDiscount = await this.getStripeCouponById(discountCode.id);
+      const stripeDiscount = await this.getStripeCouponById(discountCode.id, target);
       coupons.push({
-        coupon: await this.resolveStripeCoupon(discountCode, stripeDiscount, cartCurrency),
+        coupon: await this.resolveStripeCoupon(discountCode, stripeDiscount, cartCurrency, target),
       });
     }
 
@@ -257,14 +262,15 @@ export class StripeCouponService {
     discount: DiscountCode,
     stripeDiscount: Stripe.Coupon | undefined,
     cartCurrency: string,
+    target: StripeTarget = DEFAULT_TARGET,
   ): Promise<string> {
     if (!stripeDiscount || stripeDiscount.deleted) {
-      return this.createStripeDiscountCode(discount, cartCurrency);
+      return this.createStripeDiscountCode(discount, cartCurrency, target);
     }
 
     if (this.hasDivergentConfig(discount, stripeDiscount, cartCurrency)) {
-      await this.deleteStripeDiscountCode(discount.id);
-      return this.createStripeDiscountCode(discount, cartCurrency);
+      await this.deleteStripeDiscountCode(discount.id, target);
+      return this.createStripeDiscountCode(discount, cartCurrency, target);
     }
 
     if (stripeDiscount.valid) {
@@ -280,9 +286,12 @@ export class StripeCouponService {
     );
   }
 
-  public async getStripeCouponById(id: string): Promise<Stripe.Coupon | undefined> {
+  public async getStripeCouponById(
+    id: string,
+    target: StripeTarget = DEFAULT_TARGET,
+  ): Promise<Stripe.Coupon | undefined> {
     try {
-      const coupon = await stripe.coupons.retrieve(id);
+      const coupon = await stripeClientFor(target).coupons.retrieve(id, ...requestOptionsArgs(target));
       return coupon;
     } catch {
       log.warn('Stripe coupon not found:', id);
@@ -296,17 +305,24 @@ export class StripeCouponService {
    * cap was reached, which is what drove the delete-and-recreate that reset the counter. The Stripe
    * coupon exists to carry the price onto the invoice, not to enforce the limit. See ADR-018.
    */
-  public async createStripeDiscountCode(discount: DiscountCode, cartCurrency: string): Promise<string> {
+  public async createStripeDiscountCode(
+    discount: DiscountCode,
+    cartCurrency: string,
+    target: StripeTarget = DEFAULT_TARGET,
+  ): Promise<string> {
     const { expirationDate, currency, amount, name } = this.getDiscountConfig(discount, cartCurrency);
 
-    const newDiscount = await stripe.coupons.create({
-      id: discount.id,
-      name,
-      currency,
-      duration: 'once',
-      redeem_by: expirationDate,
-      ...amount,
-    });
+    const newDiscount = await stripeClientFor(target).coupons.create(
+      {
+        id: discount.id,
+        name,
+        currency,
+        duration: 'once',
+        redeem_by: expirationDate,
+        ...amount,
+      },
+      ...requestOptionsArgs(target),
+    );
     return newDiscount.id;
   }
 
@@ -315,9 +331,9 @@ export class StripeCouponService {
    * so a delete that quietly failed left the following create failing on a duplicate id, with the
    * cause already logged away and gone.
    */
-  public async deleteStripeDiscountCode(id: string): Promise<void> {
+  public async deleteStripeDiscountCode(id: string, target: StripeTarget = DEFAULT_TARGET): Promise<void> {
     try {
-      await stripe.coupons.del(id);
+      await stripeClientFor(target).coupons.del(id, ...requestOptionsArgs(target));
       log.info(`Stripe coupon "${id}" deleted; it no longer matched its commercetools discount code.`);
     } catch (error) {
       log.error(`Failed to delete Stripe discount code: "${id}"`, { error: redactError(error) });
@@ -362,6 +378,20 @@ export class StripeCouponService {
     );
   }
 
+  /**
+   * The percentage, in permyriad, of the cart's one code that translates into an invoice-wide relative (percentage)
+   * coupon (`translatesToWholeInvoiceCoupon`); undefined when there is none, or more than one. Pure: the cart must
+   * carry its codes and their cart discounts expanded. Used by the subscription invoice guard to expect what Stripe
+   * bills (SB3-307 R-231, ADR-031 §3), so the translation stays here (ADR-018).
+   */
+  public invoiceWidePercentOffPermyriad(cart: Cart): number | undefined {
+    const permyriads = (cart.discountCodes ?? [])
+      .filter((code) => this.translatesToWholeInvoiceCoupon(code, cart))
+      .map((code) => code.discountCode.obj?.cartDiscounts?.[0]?.obj?.value)
+      .flatMap((value) => (value?.type === 'relative' ? [value.permyriad] : []));
+    return permyriads.length === 1 ? permyriads[0] : undefined;
+  }
+
   public getDiscountConfig(discount: DiscountCode, cartCurrency: string) {
     const cartDiscount = discount.cartDiscounts[0].obj;
     if (!cartDiscount) {
@@ -403,7 +433,9 @@ export class StripeCouponService {
       });
     }
 
-    const amountOff = money?.centAmount;
+    // In Stripe units (SB3-285): the coupon is created with it and compared against Stripe's amount_off. A discount
+    // lowers what the payer pays, so a fraction of the Stripe unit (MGA) is rounded down (ADR-031 §2).
+    const amountOff = money ? toStripeAmount(money.centAmount, money.currencyCode, 'down') : undefined;
     const currency = money?.currencyCode;
     const amount = isPercentage ? { percent_off: percentOff } : isAmountOff ? { amount_off: amountOff } : null;
 

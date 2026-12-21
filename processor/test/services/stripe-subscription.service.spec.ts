@@ -38,6 +38,20 @@ describe('stripe-subscription.service', () => {
   beforeEach(async () => {
     jest.setTimeout(10000);
     jest.resetAllMocks();
+    // SB3-284: the cart reservation is exercised in stripe-subscription.service.concurrency.spec.ts;
+    // granted here so these tests keep testing what they name.
+    jest
+      .spyOn(
+        StripeSubscriptionService.prototype as unknown as { reserveSubscriptionCreation: () => unknown },
+        'reserveSubscriptionCreation',
+      )
+      .mockImplementation((async (cart: { version: number }) => ({
+        outcome: 'won',
+        cart,
+        marker: 'reserved:0:0:test',
+        keyVersion: cart.version,
+        tookOver: false,
+      })) as never);
 
     Stripe.prototype.products = {
       search: jest.fn(),
@@ -886,7 +900,8 @@ describe('stripe-subscription.service', () => {
       expect(result).toBeUndefined();
     });
 
-    test('should reuse existing shipping price when active', async () => {
+    // Reuse also requires the Price's amount and currency to match (KI-021; SB3-285, ADR-031 §7).
+    test('should reuse existing shipping price when active and its amount matches', async () => {
       const mockCart = {
         ...mockGetSubscriptionCartWithVariant(1),
         shippingInfo: {
@@ -901,6 +916,8 @@ describe('stripe-subscription.service', () => {
           {
             id: 'price_shipping_123',
             active: true,
+            unit_amount: 500,
+            currency: 'usd',
           },
         ],
         object: 'search_result',
@@ -990,7 +1007,7 @@ describe('stripe-subscription.service', () => {
         },
       } as unknown as Stripe.Response<Stripe.Subscription>;
 
-      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue();
+      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue({});
       jest.spyOn(Stripe.prototype.subscriptions, 'update').mockResolvedValue(mockSubscriptionResponse);
 
       const result = await stripeSubscriptionService.patchSubscription({
@@ -1023,7 +1040,7 @@ describe('stripe-subscription.service', () => {
         status: 'active',
       } as unknown as Stripe.Response<Stripe.Subscription>;
 
-      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue();
+      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue({});
       const updateSpy = jest
         .spyOn(Stripe.prototype.subscriptions, 'update')
         .mockResolvedValue(mockSubscriptionResponse);
@@ -1063,7 +1080,7 @@ describe('stripe-subscription.service', () => {
       const subscriptionId = 'sub_123';
       const error = new Error('Update failed');
 
-      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue();
+      jest.spyOn(StripeSubscriptionService.prototype, 'validateCustomerSubscription').mockResolvedValue({});
       jest.spyOn(Stripe.prototype.subscriptions, 'update').mockRejectedValue(error);
 
       await expect(

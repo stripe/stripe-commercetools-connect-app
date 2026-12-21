@@ -147,6 +147,9 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
   beforeEach(async () => {
     jest.setTimeout(10000);
     jest.resetAllMocks();
+    // SB3-250: the customer-ownership guard of invoice.paid has its own spec (customer-ownership); these tests
+    // are about what comes after it, so the paying Stripe customer is the cart's customer here.
+    jest.spyOn(StripeSubscriptionService.prototype as never, 'paidByOwner').mockResolvedValue(true as never);
 
     // Restore isCartFrozen default
     const cartClient = require('../../src/services/commerce-tools/cart-client');
@@ -618,6 +621,8 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
       jest.spyOn(DefaultPaymentService.prototype, 'hasTransactionInState').mockReturnValue(false);
       jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue(mockPayment__subscription_success);
 
+      // No CT payment recorded yet for this invoice's PaymentIntent (the at-least-once guard proceeds).
+      jest.spyOn(DefaultPaymentService.prototype, 'findPaymentsByInterfaceId').mockResolvedValue([]);
       // Mock the addPaymentToOrder path
       jest.spyOn(paymentSDK.ctCartService, 'getCart').mockResolvedValue({
         id: 'cart_123',
@@ -864,7 +869,8 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
             pause_collection: { behavior: 'keep_as_draft' },
             metadata: { ct_order_blocked: 'amount-mismatch', ct_order_blocked_invoice: expect.any(String) },
           },
-          { idempotencyKey: expect.stringMatching(/^hold-.+-amount-mismatch$/) },
+          // The hold key keeps its exact format (ADR-027): hold-{cart}-{invoice}-{reason}.
+          { idempotencyKey: 'hold-cart_123-in_123-amount-mismatch' },
         );
         expect(flag).toHaveBeenCalledWith(
           expect.anything(),
@@ -891,6 +897,414 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
         expect(createOrderSpy).toHaveBeenCalled();
         expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
         expect(flag).not.toHaveBeenCalled();
+      });
+
+      // SB3-250: the money came from the subscription's Stripe customer; the order goes to the cart's commercetools
+      // customer. A first cycle paid by someone else's Stripe customer (a shopper-written cus_ before the creation
+      // check existed) is held, never turned into an order. The paying customer here is cus_SHX0WSoPAeiLqd (the
+      // invoice and its subscription agree), and the cart belongs to OTHER_CUSTOMER.
+      describe('customer-ownership guard (SB3-250)', () => {
+        const OTHER_CUSTOMER = 'other-ct-customer-id';
+        const PAYING_CUSTOMER = 'cus_SHX0WSoPAeiLqd';
+        const otherCustomerCart = () => ({ ...guardedCart({ centAmount: 2000 }), customerId: OTHER_CUSTOMER });
+        /** A first-cycle invoice paid by PAYING_CUSTOMER: the subscription's customer, and the invoice's unless given. */
+        const paidInvoice = (invoiceCustomer: string = PAYING_CUSTOMER) => {
+          const invoice = guardedInvoice({ customer: invoiceCustomer });
+          (invoice.parent.subscription_details.subscription as Record<string, unknown>).customer = PAYING_CUSTOMER;
+          return invoice;
+        };
+        const retrieve = () => Stripe.prototype.customers.retrieve as unknown as jest.Mock;
+        const ownershipRefusals = () =>
+          mockLog.error.mock.calls.filter(([m]) => String(m).includes('[STRIPE_SUBSCRIPTION_CUSTOMER_NOT_CART_OWNER]'));
+
+        beforeEach(() => {
+          // The real guard, not the stub the rest of this file runs with.
+          (StripeSubscriptionService.prototype as unknown as { paidByOwner: jest.Mock }).paidByOwner.mockRestore();
+          Stripe.prototype.customers = { retrieve: jest.fn() } as unknown as Stripe.CustomersResource;
+        });
+
+        test("the victim's Stripe customer paid for another customer's cart: no order, held as customer-mismatch", async () => {
+          const flag = flagSpy();
+          retrieve().mockResolvedValue({ id: PAYING_CUSTOMER, metadata: { ct_customer_id: 'victim-ct-customer-id' } });
+
+          const createOrderSpy = await runPaidEvent(paidInvoice(), otherCustomerCart());
+
+          expect(retrieve()).toHaveBeenCalledWith(PAYING_CUSTOMER);
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(1);
+          expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledWith(
+            'sub_123',
+            {
+              pause_collection: { behavior: 'keep_as_draft' },
+              metadata: { ct_order_blocked: 'customer-mismatch', ct_order_blocked_invoice: expect.any(String) },
+            },
+            { idempotencyKey: 'hold-cart_123-in_123-customer-mismatch' },
+          );
+          expect(flag).toHaveBeenCalledWith(
+            expect.anything(),
+            'subscription_order_blocked',
+            expect.stringContaining('customer-mismatch'),
+          );
+        });
+
+        test.each([
+          ['a Stripe customer with no ct_customer_id', { id: PAYING_CUSTOMER, metadata: {} }],
+          ['a deleted Stripe customer', { id: PAYING_CUSTOMER, deleted: true }],
+        ])('%s: no order, held', async (_, stripeCustomer) => {
+          flagSpy();
+          retrieve().mockResolvedValue(stripeCustomer);
+
+          const createOrderSpy = await runPaidEvent(paidInvoice(), otherCustomerCart());
+
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(1);
+        });
+
+        test('the invoice and the subscription name different Stripe customers: no order, nothing retrieved', async () => {
+          flagSpy();
+          const createOrderSpy = await runPaidEvent(paidInvoice('cus_Other'), otherCustomerCart());
+
+          expect(retrieve()).not.toHaveBeenCalled();
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(1);
+        });
+
+        test('a cart with no customer: no order', async () => {
+          flagSpy();
+          const createOrderSpy = await runPaidEvent(paidInvoice(), guardedCart({ centAmount: 2000 }));
+
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(1);
+        });
+
+        test("control: the cart owner's own Stripe customer paid — the order is created, nothing held", async () => {
+          const flag = flagSpy();
+          retrieve().mockResolvedValue({ id: PAYING_CUSTOMER, metadata: { ct_customer_id: OTHER_CUSTOMER } });
+
+          const createOrderSpy = await runPaidEvent(paidInvoice(), otherCustomerCart());
+
+          expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+          expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+          expect(flag).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(0);
+        });
+
+        test('a transient Stripe failure checking the customer: redelivered (non-2xx), nothing held, no order', async () => {
+          const flag = flagSpy();
+          retrieve().mockRejectedValue(Object.assign(new Error('socket hang up'), { type: 'StripeConnectionError' }));
+          jest
+            .spyOn(CtPaymentCreationService.prototype, 'getStripeInvoiceExpanded')
+            .mockResolvedValue(paidInvoice() as any);
+          jest.spyOn(paymentSDK.ctCartService, 'getCartByPaymentId').mockResolvedValue(otherCustomerCart() as any);
+          const createOrderSpy = jest.spyOn(StripePaymentService.prototype, 'createOrder').mockResolvedValue(undefined);
+
+          await expect(
+            stripeSubscriptionService.processSubscriptionEventPaid(mockEvent__invoice_paid__simple),
+          ).rejects.toThrow('Failed to check the subscription customer.');
+
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+          expect(flag).not.toHaveBeenCalled();
+        });
+
+        // A first cycle whose payment had a pending charge (send_invoice, ACH still processing) and failed once:
+        // invoice.payment_failed already minted a Failed order and the cart is Ordered. When a retry pays, the
+        // ownership check must run before Charge Success is written — not where the order is minted, which this
+        // cycle never reaches again ("Cart already ordered").
+        describe('a first cycle paid by a retry after invoice.payment_failed ordered the cart', () => {
+          const runRetriedFirstCycle = async () => {
+            const updatePayment = jest
+              .spyOn(DefaultPaymentService.prototype, 'updatePayment')
+              .mockResolvedValue(mockPayment__subscription_success);
+            const createOrderSpy = await runPaidEvent(paidInvoice(), { ...otherCustomerCart(), cartState: 'Ordered' });
+            return { updatePayment, createOrderSpy };
+          };
+
+          test("paid by the victim's customer: no Charge written, no order, held and flagged", async () => {
+            const flag = flagSpy();
+            retrieve().mockResolvedValue({
+              id: PAYING_CUSTOMER,
+              metadata: { ct_customer_id: 'victim-ct-customer-id' },
+            });
+
+            const { updatePayment, createOrderSpy } = await runRetriedFirstCycle();
+
+            expect(updatePayment).not.toHaveBeenCalled();
+            expect(createOrderSpy).not.toHaveBeenCalled();
+            expect(ownershipRefusals()).toHaveLength(1);
+            expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledWith(
+              'sub_123',
+              expect.objectContaining({ metadata: expect.objectContaining({ ct_order_blocked: 'customer-mismatch' }) }),
+              { idempotencyKey: 'hold-cart_123-in_123-customer-mismatch' },
+            );
+            expect(flag).toHaveBeenCalledWith(
+              expect.anything(),
+              'subscription_order_blocked',
+              expect.stringContaining('First cycle paid, no order (customer-mismatch)'),
+            );
+          });
+
+          test("control: paid by the owner's customer — Charge Success written, checked once, nothing held", async () => {
+            const flag = flagSpy();
+            retrieve().mockResolvedValue({ id: PAYING_CUSTOMER, metadata: { ct_customer_id: OTHER_CUSTOMER } });
+
+            const { updatePayment } = await runRetriedFirstCycle();
+
+            expect(updatePayment).toHaveBeenCalled();
+            expect(retrieve()).toHaveBeenCalledTimes(1);
+            expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+            expect(flag).not.toHaveBeenCalled();
+          });
+        });
+
+        // Only a definitive answer about the customer may hold a cycle: a missing customer (Stripe's real
+        // resource_missing shape) is one; a permission or authentication error says nothing about ownership.
+        test('the paying customer no longer exists (resource_missing, 404): no order, held', async () => {
+          flagSpy();
+          retrieve().mockRejectedValue(
+            Object.assign(new Error('No such customer: cus_SHX0WSoPAeiLqd'), {
+              type: 'StripeInvalidRequestError',
+              statusCode: 404,
+              code: 'resource_missing',
+            }),
+          );
+
+          const createOrderSpy = await runPaidEvent(paidInvoice(), otherCustomerCart());
+
+          expect(createOrderSpy).not.toHaveBeenCalled();
+          expect(ownershipRefusals()).toHaveLength(1);
+          expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledWith(
+            'sub_123',
+            expect.objectContaining({ metadata: expect.objectContaining({ ct_order_blocked: 'customer-mismatch' }) }),
+            expect.anything(),
+          );
+        });
+
+        test.each([
+          ['a permission error (restricted key)', { type: 'StripePermissionError', statusCode: 403 }],
+          ['an authentication error (revoked key)', { type: 'StripeAuthenticationError', statusCode: 401 }],
+          [
+            'another invalid request',
+            { type: 'StripeInvalidRequestError', statusCode: 400, code: 'parameter_invalid' },
+          ],
+        ])('%s checking the customer: redelivered, nothing held, no order', async (_, shape) => {
+          const flag = flagSpy();
+          retrieve().mockRejectedValue(Object.assign(new Error('Stripe refused'), shape));
+
+          await expect(runPaidEvent(paidInvoice(), otherCustomerCart())).rejects.toThrow(
+            'Failed to check the subscription customer.',
+          );
+
+          expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+          expect(flag).not.toHaveBeenCalled();
+        });
+
+        // AC-3: the guard is not limited to the first cycle. A subscription created on a victim's customer before
+        // the creation check existed keeps renewing; each renewal's order would go to the subscription's
+        // ct_customer_id (another customer). Every such cycle writes nothing and is held.
+        describe('renewals (billing_reason subscription_cycle)', () => {
+          const renewalInvoice = () => {
+            const invoice = paidInvoice() as any;
+            invoice.billing_reason = 'subscription_cycle';
+            invoice.id = 'in_cycle_2';
+            invoice.parent.subscription_details.metadata = {
+              ...invoice.parent.subscription_details.metadata,
+              ct_customer_id: OTHER_CUSTOMER,
+              cart_id: 'cart_123',
+            };
+            return invoice;
+          };
+          let createNewOrder: jest.Mock;
+          let addToOrder: jest.Mock;
+          let updatePayment: jest.SpiedFunction<typeof DefaultPaymentService.prototype.updatePayment>;
+
+          const runRenewal = async (mode: 'createOrder' | 'addPaymentToOrder') => {
+            setupMockConfig({ subscriptionPaymentHandling: mode });
+            jest.spyOn(DefaultPaymentService.prototype, 'hasTransactionInState').mockReturnValue(false);
+            jest
+              .spyOn(CtPaymentCreationService.prototype, 'getStripeInvoiceExpanded')
+              .mockResolvedValue(renewalInvoice());
+            return stripeSubscriptionService.processSubscriptionEventPaid(mockEvent__invoice_paid__simple);
+          };
+
+          beforeEach(() => {
+            const internals = StripeSubscriptionService.prototype as any;
+            createNewOrder = jest
+              .spyOn(internals, 'handleSubscriptionPaymentCreateNewOrder')
+              .mockResolvedValue('renewal-payment' as never) as unknown as jest.Mock;
+            addToOrder = jest
+              .spyOn(internals, 'handlePaidSubscriptionPaymentWithCart')
+              .mockResolvedValue(true as never) as unknown as jest.Mock;
+            updatePayment = jest
+              .spyOn(DefaultPaymentService.prototype, 'updatePayment')
+              .mockResolvedValue(mockPayment__subscription_success);
+          });
+
+          test.each(['createOrder', 'addPaymentToOrder'] as const)(
+            "%s: a renewal paid by the victim's customer writes nothing and is held as customer-mismatch",
+            async (mode) => {
+              const flag = flagSpy();
+              retrieve().mockResolvedValue({
+                id: PAYING_CUSTOMER,
+                metadata: { ct_customer_id: 'victim-ct-customer-id' },
+              });
+
+              await runRenewal(mode);
+
+              expect(retrieve()).toHaveBeenCalledWith(PAYING_CUSTOMER);
+              expect(createNewOrder).not.toHaveBeenCalled();
+              expect(addToOrder).not.toHaveBeenCalled();
+              expect(updatePayment).not.toHaveBeenCalled();
+              expect(ownershipRefusals()).toHaveLength(1);
+              expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledWith(
+                'sub_123',
+                {
+                  pause_collection: { behavior: 'keep_as_draft' },
+                  metadata: { ct_order_blocked: 'customer-mismatch', ct_order_blocked_invoice: 'in_cycle_2' },
+                },
+                { idempotencyKey: 'hold-cart_123-in_cycle_2-customer-mismatch' },
+              );
+              expect(flag).toHaveBeenCalledWith(
+                expect.anything(),
+                'subscription_order_blocked',
+                expect.stringContaining('Renewal paid, no order (customer-mismatch)'),
+              );
+            },
+          );
+
+          test.each(['createOrder', 'addPaymentToOrder'] as const)(
+            "control, %s: the subscription owner's own customer paid — the renewal proceeds, nothing held",
+            async (mode) => {
+              const flag = flagSpy();
+              retrieve().mockResolvedValue({ id: PAYING_CUSTOMER, metadata: { ct_customer_id: OTHER_CUSTOMER } });
+
+              await runRenewal(mode);
+
+              expect(mode === 'createOrder' ? createNewOrder : addToOrder).toHaveBeenCalled();
+              expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+              expect(flag).not.toHaveBeenCalled();
+              expect(ownershipRefusals()).toHaveLength(0);
+            },
+          );
+
+          // A renewal whose first attempt failed and a retry then paid: on a pre-Basil STRIPE_API_VERSION the invoice
+          // carries its payment_intent, invoice.payment_failed already created the cycle's own CT payment, and this
+          // invoice.paid resolves to it (isPaymentFailed). The guard must still run before any transaction is written.
+          describe('a renewal paid by a retry after a failed attempt (pre-Basil API version)', () => {
+            const cyclePayment = { ...mockPayment__subscription_success, id: 'ct_payment_cycle_2', version: 3 };
+            const runRetriedRenewal = async (mode: 'createOrder' | 'addPaymentToOrder') => {
+              setupMockConfig({ subscriptionPaymentHandling: mode });
+              jest.spyOn(DefaultPaymentService.prototype, 'hasTransactionInState').mockReturnValue(false);
+              jest
+                .spyOn(DefaultPaymentService.prototype, 'findPaymentsByInterfaceId')
+                .mockResolvedValue([cyclePayment]);
+              jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue(cyclePayment);
+              const invoice = renewalInvoice();
+              invoice.payment_intent = { id: 'pi_cycle_2', status: 'succeeded' };
+              jest.spyOn(CtPaymentCreationService.prototype, 'getStripeInvoiceExpanded').mockResolvedValue(invoice);
+              const createOrderSpy = jest
+                .spyOn(StripePaymentService.prototype, 'createOrder')
+                .mockResolvedValue(undefined);
+              await stripeSubscriptionService.processSubscriptionEventPaid(mockEvent__invoice_paid__simple);
+              return createOrderSpy;
+            };
+
+            test.each(['createOrder', 'addPaymentToOrder'] as const)(
+              "%s: paid by the victim's customer — no Charge written, no order, held on the cycle's payment",
+              async (mode) => {
+                const flag = flagSpy();
+                retrieve().mockResolvedValue({
+                  id: PAYING_CUSTOMER,
+                  metadata: { ct_customer_id: 'victim-ct-customer-id' },
+                });
+
+                const createOrderSpy = await runRetriedRenewal(mode);
+
+                expect(updatePayment).not.toHaveBeenCalled();
+                expect(createOrderSpy).not.toHaveBeenCalled();
+                expect(createNewOrder).not.toHaveBeenCalled();
+                expect(addToOrder).not.toHaveBeenCalled();
+                expect(ownershipRefusals()).toHaveLength(1);
+                expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledWith(
+                  'sub_123',
+                  expect.objectContaining({
+                    metadata: expect.objectContaining({ ct_order_blocked: 'customer-mismatch' }),
+                  }),
+                  { idempotencyKey: 'hold-cart_123-in_cycle_2-customer-mismatch' },
+                );
+                expect(flag).toHaveBeenCalledWith(
+                  expect.objectContaining({ id: 'ct_payment_cycle_2' }),
+                  'subscription_order_blocked',
+                  expect.stringContaining('Renewal paid, no order (customer-mismatch)'),
+                );
+              },
+            );
+
+            test("control: paid by the owner's customer — the Charge is written as before, nothing held", async () => {
+              const flag = flagSpy();
+              retrieve().mockResolvedValue({ id: PAYING_CUSTOMER, metadata: { ct_customer_id: OTHER_CUSTOMER } });
+
+              await runRetriedRenewal('createOrder');
+
+              expect(updatePayment).toHaveBeenCalled();
+              expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+              expect(flag).not.toHaveBeenCalled();
+            });
+          });
+
+          // The flag lands on the payment the subscription points at, which on a renewal already has its order and
+          // may carry its own status. ADR-027 lets an ACH late return replace this flag; the same precedence holds the
+          // other way round, so the hold never overwrites it (the Stripe metadata records the hold).
+          test('the hold keeps a status the payment already carries (an ACH late return), and still pauses', async () => {
+            const flag = flagSpy();
+            retrieve().mockResolvedValue({
+              id: PAYING_CUSTOMER,
+              metadata: { ct_customer_id: 'victim-ct-customer-id' },
+            });
+            jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue({
+              ...mockPayment__subscription_success,
+              paymentStatus: { interfaceCode: 'ach_late_return', interfaceText: 'ACH late return after settlement' },
+            } as any);
+
+            await runRenewal('createOrder');
+
+            expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledTimes(1);
+            expect(flag).not.toHaveBeenCalled();
+            expect(mockLog.error).toHaveBeenCalledWith(
+              expect.stringContaining('already carries another status, kept'),
+              expect.objectContaining({ keptInterfaceCode: 'ach_late_return', reason: 'customer-mismatch' }),
+            );
+          });
+
+          test('the hold re-flags a payment already flagged by an earlier hold', async () => {
+            const flag = flagSpy();
+            retrieve().mockResolvedValue({
+              id: PAYING_CUSTOMER,
+              metadata: { ct_customer_id: 'victim-ct-customer-id' },
+            });
+            jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue({
+              ...mockPayment__subscription_success,
+              paymentStatus: { interfaceCode: 'subscription_order_blocked' },
+            } as any);
+
+            await runRenewal('createOrder');
+
+            expect(flag).toHaveBeenCalledWith(expect.anything(), 'subscription_order_blocked', expect.any(String));
+          });
+
+          test('a non-customer-mismatch reason is still never held on a renewal (ADR-027 unchanged)', async () => {
+            flagSpy();
+            const holder = (stripeSubscriptionService as any).holdBlockedFirstCycle.bind(stripeSubscriptionService);
+            await holder({
+              invoice: renewalInvoice(),
+              subscription: { id: 'sub_123' },
+              paymentId: 'ct_payment_123',
+              cartId: 'cart_123',
+              reason: 'amount-mismatch',
+            });
+            expect(Stripe.prototype.subscriptions.update).not.toHaveBeenCalled();
+          });
+        });
       });
 
       test('a mismatch the guard only logs (trial) is not held', async () => {
@@ -968,6 +1382,35 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
         },
       );
 
+      // SB3-287: the shared classifier decides by status, so a 5xx or a request that got no answer on the flag is
+      // redelivered too; a 404 stays permanent. setPaymentStatusInterface posts through the raw commercetools client
+      // (payment-client.ts), not the payments SDK, so its rejections carry `statusCode` (never `httpErrorStatus`), and
+      // a network failure is the client's plain `{ body: null, error }` object with status 0.
+      test.each([
+        [
+          'a commercetools 500 (statusCode)',
+          Object.assign(new Error('Internal Server Error'), { statusCode: 500 }),
+          true,
+        ],
+        ['a commercetools 504 (statusCode)', Object.assign(new Error('Gateway Timeout'), { statusCode: 504 }), true],
+        [
+          "the commercetools client's network failure (plain object, status 0)",
+          { body: null, error: { code: 'NetworkError', statusCode: 0, message: 'fetch failed' } },
+          true,
+        ],
+        ['a commercetools 404 (statusCode)', Object.assign(new Error('Not found'), { statusCode: 404 }), false],
+      ])('a failure of the CT flag: %s → redelivered %s', async (_case, ctError, redelivered) => {
+        jest.spyOn(PaymentClient, 'setPaymentStatusInterface').mockRejectedValue(ctError);
+
+        const outcome = runPaidEvent(guardedInvoice(), guardedCart({ centAmount: 7000 }));
+        if (redelivered) {
+          await expect(outcome).rejects.toMatchObject({ name: 'SubscriptionHoldFailedError' });
+        } else {
+          await expect(outcome).resolves.toBeDefined();
+        }
+        expect(Stripe.prototype.subscriptions.update).toHaveBeenCalledTimes(1);
+      });
+
       test('a permanent failure of the CT flag is logged and does not fail the webhook (the Stripe metadata records the case)', async () => {
         jest.spyOn(PaymentClient, 'setPaymentStatusInterface').mockRejectedValue(new Error('ct down'));
 
@@ -1004,6 +1447,214 @@ describe('Subscription Order Creation Fixes (SUB-ORDER-FIX-05)', () => {
       const createOrderSpy = await runPaidEvent(guardedInvoice({ currency: 'eur' }), guardedCart({ centAmount: 2000 }));
 
       expect(createOrderSpy).not.toHaveBeenCalled();
+    });
+
+    // SB3-285: ISK is whole units in commercetools and two-decimal in Stripe — 50,000 ISK is a Stripe total of 5,000,000.
+    // SB3-307 (R-159): Stripe rounds each MGA Price on its own and multiplies by the quantity, so the guard
+    // compares the invoice with the sum Stripe bills, not with one round-up of the cart total.
+    describe('MGA with a fraction of an ariary (SB3-307)', () => {
+      const mga = (centAmount: number) => ({
+        type: 'centPrecision',
+        currencyCode: 'MGA',
+        centAmount,
+        fractionDigits: 2,
+      });
+      const mgaLine = (unit: number, quantity: number) => ({
+        quantity,
+        price: { value: mga(unit) },
+        totalPrice: mga(unit * quantity),
+      });
+      const cartWith = (lines: ReturnType<typeof mgaLine>[]) => ({
+        ...guardedCart({ centAmount: 0 }),
+        lineItems: lines,
+        totalPrice: mga(lines.reduce((sum, line) => sum + line.totalPrice.centAmount, 0)),
+      });
+
+      test('creates the order for 849.15 x 2 billed as 850 x 2 = 1700', async () => {
+        const createOrderSpy = await runPaidEvent(
+          guardedInvoice({ currency: 'mga', amount_paid: 1700 }),
+          cartWith([mgaLine(84915, 2)]),
+        );
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('creates the order for two fractional lines billed 850 + 101 = 951', async () => {
+        const createOrderSpy = await runPaidEvent(
+          guardedInvoice({ currency: 'mga', amount_paid: 951 }),
+          cartWith([mgaLine(84915, 1), mgaLine(10050, 1)]),
+        );
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      // R-231 (SB3-307): with a percentage cart code, Stripe discounts the subtotal of the Prices it bills, already
+      // rounded line by line, once and half-up (measured in test mode 2026-12-14: 850 x 3 at 50% → 1275; 997 at
+      // 50% → 498; 33.33% on 851 + 300 + 1 → 768). The guard expects S − roundHalfUp(S x p), never less than the
+      // commercetools total.
+      const mgaPercentCode = (permyriad: number, targetType = 'totalPrice') => ({
+        state: 'MatchesCart',
+        discountCode: {
+          id: 'dc_mga',
+          obj: {
+            id: 'dc_mga',
+            cartDiscounts: [{ obj: { target: { type: targetType }, value: { type: 'relative', permyriad } } }],
+          },
+        },
+      });
+      const discountedInvoice = (total: number) =>
+        guardedInvoice({
+          currency: 'mga',
+          amount_paid: total,
+          total_discount_amounts: [{ amount: 1, discount: 'di_1' }],
+        });
+      const withCode = (cart: ReturnType<typeof cartWith>, code: object, centAmount: number) => ({
+        ...cart,
+        discountCodes: [code],
+        totalPrice: mga(centAmount),
+      });
+
+      test('R-231: an MGA invoice with a percentage cart code is expected as Stripe discounts it (849.15 x 3 at 50% → 1275)', async () => {
+        // commercetools: 2547.45 at 50% = 1273.73; Stripe: 850 x 3 = 2550 at 50% = 1275.
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(1275),
+          withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000), 127373),
+        );
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('R-231: the percentage is rounded half-up on the subtotal (997 at 50% → 498)', async () => {
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(498),
+          withCode(cartWith([mgaLine(99650, 1)]), mgaPercentCode(5000), 49825),
+        );
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('R-231: an unexpanded discount code is read from the expanded cart', async () => {
+        const cartClient = require('../../src/services/commerce-tools/cart-client');
+        const expanded = withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000), 127373);
+        cartClient.getCartExpanded.mockResolvedValue(expanded);
+        const unexpanded = { ...expanded, discountCodes: [{ state: 'MatchesCart', discountCode: { id: 'dc_mga' } }] };
+
+        const createOrderSpy = await runPaidEvent(discountedInvoice(1275), unexpanded);
+
+        expect(cartClient.getCartExpanded).toHaveBeenCalledWith('cart_123');
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('R-231: never expects less than the commercetools total, so a short payment is still blocked', async () => {
+        // 1273.73 in commercetools → at least 1274 − 1 (tolerance) = 1273 must be collected.
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(1272),
+          withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000), 127373),
+        );
+
+        expect(createOrderSpy).not.toHaveBeenCalled();
+      });
+
+      test('R-231: an invoice the percentage formula does not explain is still blocked (1277 for 1275)', async () => {
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(1277),
+          withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000), 127373),
+        );
+
+        expect(createOrderSpy).not.toHaveBeenCalled();
+      });
+
+      test('R-231: custom line items and shipping are part of the subtotal Stripe discounts (849.15 + 100.50 + 50.25 at 50% → 501)', async () => {
+        // Stripe bills 850 + 101 + 51 = 1002 and takes 501 off; commercetools: 1000.00 at 50% = 500.00.
+        const cart = {
+          ...withCode(cartWith([mgaLine(84915, 1)]), mgaPercentCode(5000), 50000),
+          customLineItems: [{ totalPrice: mga(10050) }],
+          shippingInfo: { price: mga(5025) },
+        };
+
+        const createOrderSpy = await runPaidEvent(discountedInvoice(501), cart);
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('R-231: a single-line relative line-item code (ADR-026 base case) is expected as an invoice-wide coupon', async () => {
+        const code = mgaPercentCode(5000, 'lineItems');
+        const cartDiscountId = 'cd_mga';
+        (code.discountCode.obj.cartDiscounts[0] as Record<string, unknown>).id = cartDiscountId;
+        const line = {
+          ...mgaLine(99650, 1),
+          discountedPricePerQuantity: [
+            { quantity: 1, discountedPrice: { includedDiscounts: [{ discount: { id: cartDiscountId } }] } },
+          ],
+        };
+
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(498),
+          withCode(cartWith([line] as ReturnType<typeof mgaLine>[]), code, 49825),
+        );
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
+
+      test('R-231: a code that cannot be read leaves the line-by-line expectation, with a warning', async () => {
+        const cartClient = require('../../src/services/commerce-tools/cart-client');
+        cartClient.getCartExpanded.mockRejectedValue(new Error('ct down'));
+        const unexpanded = {
+          ...withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000), 127373),
+          discountCodes: [{ state: 'MatchesCart', discountCode: { id: 'dc_mga' } }],
+        };
+
+        // Line by line: 127373 + 3 x 85 = 127628 → 1277. Stripe's 1275 is 2 off: blocked, as before R-231.
+        const blocked = await runPaidEvent(discountedInvoice(1275), unexpanded);
+        expect(blocked).not.toHaveBeenCalled();
+        expect(mockLog.warn).toHaveBeenCalledWith(
+          expect.stringContaining('could not be read'),
+          expect.objectContaining({ ctCartId: 'cart_123' }),
+        );
+      });
+
+      test('R-231: a code that is not invoice-wide does not change the expected total', async () => {
+        // A line-item code on a cart of 3 units is refused at checkout (ADR-026); if such a cart reaches the
+        // guard, the expected total stays the line-by-line sum, and Stripe's 1275 does not match it.
+        const createOrderSpy = await runPaidEvent(
+          discountedInvoice(1275),
+          withCode(cartWith([mgaLine(84915, 3)]), mgaPercentCode(5000, 'lineItems'), 127373),
+        );
+
+        expect(createOrderSpy).not.toHaveBeenCalled();
+      });
+
+      test('still blocks an invoice that collected less than Stripe would bill (1699 for 1700)', async () => {
+        const createOrderSpy = await runPaidEvent(
+          guardedInvoice({ currency: 'mga', amount_paid: 1699 }),
+          cartWith([mgaLine(84915, 2)]),
+        );
+
+        expect(createOrderSpy).not.toHaveBeenCalled();
+      });
+    });
+
+    describe.each([
+      ['ISK', 50000, 5000000],
+      ['UGX', 500000, 50000000],
+    ])('%s (SB3-285)', (currencyCode, centAmount, stripeAmount) => {
+      const cartIn = () => ({
+        ...guardedCart({ centAmount }),
+        totalPrice: { type: 'centPrecision', currencyCode, centAmount, fractionDigits: 0 },
+      });
+      const currency = currencyCode.toLowerCase();
+
+      test('blocks the order when the invoice collected 1% of the cart', async () => {
+        const createOrderSpy = await runPaidEvent(guardedInvoice({ currency, amount_paid: centAmount }), cartIn());
+
+        expect(createOrderSpy).not.toHaveBeenCalled();
+      });
+
+      test('creates the order when the invoice collected the full value', async () => {
+        const createOrderSpy = await runPaidEvent(guardedInvoice({ currency, amount_paid: stripeAmount }), cartIn());
+
+        expect(createOrderSpy).toHaveBeenCalledWith(expect.objectContaining({ paymentState: 'Paid' }));
+      });
     });
 
     // The legitimate-divergence matrix. In each of these a first invoice may differ from the cart

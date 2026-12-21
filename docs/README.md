@@ -2,7 +2,7 @@
 
 This directory contains comprehensive documentation for the Stripe-Commercetools payment connector.
 
-> **Where to look first.** `CHANGELOG.md` below is kept current. The **feature guides** in this directory
+> **Where to look first.** The **feature guides** in this directory
 > are point-in-time write-ups from the release that introduced each feature (2025 – early 2026) and are not
 > revised afterwards — they are accurate about the feature they describe and silent about everything added
 > since. The living, maintained description of how the connector behaves today is `../context/`:
@@ -14,8 +14,7 @@ This directory contains comprehensive documentation for the Stripe-Commercetools
 ## Core Documentation
 
 ### [CHANGELOG.md](./CHANGELOG.md)
-Complete changelog documenting all updates, improvements, and breaking changes across versions. **Current** —
-including ACH Direct Debit and bank transfers.
+Changelog documenting updates, improvements, and breaking changes across versions.
 
 ### [recent-improvements-summary.md](./recent-improvements-summary.md)
 Summary of recent architectural improvements and enhancements to the connector.
@@ -26,10 +25,10 @@ Overview of the connector's implementation architecture and design decisions.
 ## Feature Documentation
 
 ### [multiple-refunds-multicapture.md](./multiple-refunds-multicapture.md)
-**OPT-IN FEATURE**: Comprehensive guide to multiple refunds and multicapture support. Covers:
-- **Opt-in configuration**: Disabled by default via `STRIPE_ENABLE_MULTI_OPERATIONS` feature flag
+Guide to multicapture (**opt-in**) and multiple refunds (**always on**). Covers:
+- **Opt-in configuration**: multicapture is disabled by default via `STRIPE_ENABLE_MULTI_OPERATIONS`; refunds, one or several, are recorded from the `refund.*` events whatever that flag says
 - Multicapture implementation and partial capture handling
-- Enhanced refund processing with Stripe API integration
+- Refund recording: one Refund transaction per Stripe refund (`re_…`), its state following the refund
 - Webhook event routing and conditional processing
 - Configuration prerequisites and requirements
 - Testing, troubleshooting, and backward compatibility
@@ -80,11 +79,6 @@ Payment flow with invoice creation sequence diagram.
 
 ### [Submit Payment without Invoice.png](./Submit%20Payment%20without%20Invoice.png)
 Payment flow without invoice creation sequence diagram.
-
-## Context7 Libraries
-
-### [context7-libraries/](./context7-libraries/)
-Documentation for Context7 library integrations and examples.
 
 ## Getting Started
 

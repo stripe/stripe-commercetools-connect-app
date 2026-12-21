@@ -53,7 +53,26 @@ import * as OrderClient from '../../src/services/commerce-tools/order-client';
 import { StripeCustomerService } from '../../src/services/stripe-customer.service';
 import { mockCtCustomerData, mockCtCustomerId, mockStripeCustomerId } from '../utils/mock-customer-data';
 import * as StripeClient from '../../src/clients/stripe.client';
-import { CT_CUSTOM_FIELD_TAX_CALCULATIONS } from '../../src/constants';
+import { CT_CUSTOM_FIELD_TAX_CALCULATIONS, STOREFRONT_PAYMENT_METHOD_OPTIONS } from '../../src/constants';
+import * as Context from '../../src/libs/fastify/context/context';
+import * as ConfigurationStore from '../../src/services/credentials/configuration-store';
+import { ErrorInvalidOperation } from '@commercetools/connect-payments-sdk';
+import {
+  CART_ID,
+  CONNECTED_TARGET,
+  CONNECTOR_CLIENT_ID,
+  EU_SET,
+  fakeStripeClient,
+  FakeStripeClient,
+  MX_SET,
+  OWN_TARGET,
+  ownPayment,
+  REASSIGNED_STORES,
+  recordedOn,
+  snapshotOf,
+  STORES,
+  withPayments,
+} from '../utils/mock-credentials-data';
 
 jest.mock('stripe', () => ({
   __esModule: true,
@@ -110,6 +129,14 @@ function setupMockConfig(keysAndValues: Record<string, string>) {
   jest.spyOn(Config, 'getConfig').mockReturnValue(mockConfig as ReturnType<typeof Config.getConfig>);
 }
 
+// createPaymentIntent reads the cart's payments to count its ended attempts. The mock carts carry one payment
+// ('paymentId'); it backs no PaymentIntent of these tests and has not ended, so creation goes on as before.
+function mockCartPaymentReads() {
+  return jest
+    .spyOn(DefaultPaymentService.prototype, 'getPayment')
+    .mockResolvedValue({ ...mockGetPaymentResult, id: 'paymentId' });
+}
+
 describe('stripe-payment.service', () => {
   const opts: StripePaymentServiceOptions = {
     ctCartService: paymentSDK.ctCartService,
@@ -123,6 +150,15 @@ describe('stripe-payment.service', () => {
   beforeEach(() => {
     jest.setTimeout(10000);
     jest.resetAllMocks();
+    // SB3-250: a purchase checks the stored Stripe customer in Stripe before using it; this is that customer.
+    Stripe.prototype.customers = {
+      retrieve: jest
+        .fn()
+        .mockResolvedValue({ id: mockStripeCustomerId, metadata: { ct_customer_id: mockCtCustomerId } }),
+    } as unknown as Stripe.CustomersResource;
+    // These tests call the service with no request context; the cart-id getter rejects a session without a
+    // cart (401, ADR-028), so the session cart is supplied here. getCart is mocked per test.
+    jest.spyOn(Context, 'getCartIdFromContext').mockReturnValue('session-cart-id');
     Stripe.prototype.paymentIntents = {
       create: jest.fn(),
       update: jest.fn(),
@@ -168,6 +204,36 @@ describe('stripe-payment.service', () => {
   });
 
   describe('method status', () => {
+    test.each([
+      [false, []],
+      [true, ['manage_key_value_documents']],
+    ])('with multi-account mode %p the permissions check requires the seven of today plus %j', async (on, extra) => {
+      jest
+        .spyOn(Config, 'getConfig')
+        .mockReturnValue({ ...Config.config, multiAccountEnabled: on } as ReturnType<typeof Config.getConfig>);
+      const check = jest
+        .spyOn(StatusHandler, 'healthCheckCommercetoolsPermissions')
+        .mockReturnValue(async () => ({ name: 'CoCo Permissions', status: 'UP', details: {} }) as HealthCheckResult);
+      Stripe.prototype.paymentMethods = {
+        list: jest
+          .fn<() => Promise<Stripe.ApiList<Stripe.PaymentMethod>>>()
+          .mockResolvedValue(mockStripePaymentMethodsList),
+      } as unknown as Stripe.PaymentMethodsResource;
+
+      await new StripePaymentService(opts).status();
+
+      expect(check.mock.calls[0][0].requiredPermissions).toEqual([
+        'manage_payments',
+        'view_sessions',
+        'view_api_clients',
+        'manage_orders',
+        'introspect_oauth_tokens',
+        'manage_checkout_payment_intents',
+        'manage_types',
+        ...extra,
+      ]);
+    });
+
     test('should return Stripe status successfully', async () => {
       const mockHealthCheckFunction: () => Promise<HealthCheckResult> = async () => {
         const result: HealthCheckResult = {
@@ -401,7 +467,7 @@ describe('stripe-payment.service', () => {
               action: 'capturePayment',
               amount: {
                 centAmount: 150000,
-                currencyCode: 'USD',
+                currencyCode: 'GBP',
               },
             },
           ],
@@ -439,7 +505,7 @@ describe('stripe-payment.service', () => {
               action: 'capturePayment',
               amount: {
                 centAmount: 150000,
-                currencyCode: 'USD',
+                currencyCode: 'GBP',
               },
             },
           ],
@@ -477,7 +543,7 @@ describe('stripe-payment.service', () => {
               action: 'capturePayment',
               amount: {
                 centAmount: 150000,
-                currencyCode: 'USD',
+                currencyCode: 'GBP',
               },
             },
           ],
@@ -528,7 +594,7 @@ describe('stripe-payment.service', () => {
       const modifyPaymentOpts: ModifyPayment = {
         paymentId: 'dummy-paymentId',
         data: {
-          actions: [{ action: 'capturePayment', amount: { centAmount: 150000, currencyCode: 'USD' } }],
+          actions: [{ action: 'capturePayment', amount: { centAmount: 150000, currencyCode: 'GBP' } }],
         },
       };
 
@@ -578,7 +644,7 @@ describe('stripe-payment.service', () => {
               action: 'refundPayment',
               amount: {
                 centAmount: 150000,
-                currencyCode: 'USD',
+                currencyCode: 'GBP',
               },
             },
           ],
@@ -598,7 +664,17 @@ describe('stripe-payment.service', () => {
       const result = await paymentService.modifyPayment(modifyPaymentOpts);
       expect(result?.outcome).toStrictEqual('received');
       expect(getPaymentMock).toHaveBeenCalled();
-      expect(updatePaymentMock).toHaveBeenCalledTimes(0);
+      expect(updatePaymentMock).toHaveBeenCalledTimes(1);
+      // Recorded at once with the refund's own id and amount, so the next refund's sequence counts it (SB3-293 N-1).
+      expect(updatePaymentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transaction: expect.objectContaining({
+            type: 'Refund',
+            interactionId: 're_11111',
+            amount: { centAmount: 1000, currencyCode: 'USD' },
+          }),
+        }),
+      );
       expect(stripeApiMock).toHaveBeenCalled();
     });
 
@@ -611,7 +687,7 @@ describe('stripe-payment.service', () => {
               action: 'refundPayment',
               amount: {
                 centAmount: 150000,
-                currencyCode: 'USD',
+                currencyCode: 'GBP',
               },
             },
           ],
@@ -673,9 +749,9 @@ describe('stripe-payment.service', () => {
       const result = await paymentService.modifyPayment(modifyPaymentOpts);
       expect(result?.outcome).toStrictEqual('received');
       expect(getPaymentMock).toHaveBeenCalled();
-      expect(updatePaymentMock).toHaveBeenCalledTimes(0);
+      expect(updatePaymentMock).toHaveBeenCalledTimes(1);
       expect(stripeApiMock).toHaveBeenCalled();
-      expect(mockHasTransactionInState).toHaveBeenCalledTimes(4);
+      expect(mockHasTransactionInState).toHaveBeenCalledTimes(3);
     });
 
     test('should reverse refund a payment rejected', async () => {
@@ -718,12 +794,22 @@ describe('stripe-payment.service', () => {
       expect(getPaymentMock).toHaveBeenCalled();
       expect(updatePaymentMock).toHaveBeenCalledTimes(0);
       expect(stripeApiMock).toHaveBeenCalled();
-      expect(mockHasTransactionInState).toHaveBeenCalledTimes(4);
+      expect(mockHasTransactionInState).toHaveBeenCalledTimes(3);
     });
   });
 
   describe('method updatePaymentIntentStripeSuccessful', () => {
-    const matchingPayment = { ...mockGetPaymentResult, interfaceId: 'paymentId' };
+    // A Payment this connector created (its paymentInterface, its API client as creator): a confirmation refuses any
+    // other, whatever the multi-account mode (ADR-008 Addendum).
+    const matchingPayment = {
+      ...mockGetPaymentResult,
+      interfaceId: 'paymentId',
+      paymentMethodInfo: { ...mockGetPaymentResult.paymentMethodInfo, paymentInterface: 'stripe' },
+      createdBy: { clientId: Config.getConfig().clientId },
+    };
+    // The session's cart. Every PaymentIntent the connector creates names its cart in cart_id metadata, and the
+    // confirmation refuses one that names another cart (KI-076), so the retrieved PaymentIntent names this one.
+    const SESSION_CART_ID = 'session-cart';
 
     // Build a retrieved PaymentIntent whose amount/currency match the CT payment's amountPlanned
     // (GBP / 120000) so amount/currency validation passes unless a test overrides it.
@@ -733,6 +819,7 @@ describe('stripe-payment.service', () => {
         status: 'succeeded',
         amount: matchingPayment.amountPlanned.centAmount,
         currency: matchingPayment.amountPlanned.currencyCode.toLowerCase(),
+        metadata: { ...mockStripeRetrievePaymentResult.metadata, cart_id: SESSION_CART_ID },
         ...overrides,
       } as Stripe.Response<Stripe.PaymentIntent>);
 
@@ -747,9 +834,12 @@ describe('stripe-payment.service', () => {
     // normal state and only breaks when the cart was edited after the PaymentIntent was created,
     // which has its own test below.
     const stubCartAndPayment = (cartAmount = matchingPayment.amountPlanned) => {
-      jest
-        .spyOn(DefaultCartService.prototype, 'getCart')
-        .mockResolvedValue({ ...mockGetCartResult(), totalPrice: cartAmount, taxedPrice: undefined } as Cart);
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue({
+        ...mockGetCartResult(),
+        id: SESSION_CART_ID,
+        totalPrice: cartAmount,
+        taxedPrice: undefined,
+      } as Cart);
       jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockReturnValue(Promise.resolve(matchingPayment));
       jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
     };
@@ -778,7 +868,7 @@ describe('stripe-payment.service', () => {
       stubCartAndPayment();
       jest
         .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
-        .mockReturnValue(mockRetrievedPI({ status: 'requires_capture' }));
+        .mockReturnValue(mockRetrievedPI({ status: 'requires_capture', capture_method: 'manual' }));
       const updatePaymentMock = jest
         .spyOn(DefaultPaymentService.prototype, 'updatePayment')
         .mockReturnValue(Promise.resolve(mockGetPaymentResult));
@@ -788,6 +878,32 @@ describe('stripe-payment.service', () => {
       expect(result).toBe(PaymentModificationStatus.APPROVED);
       expect(updatePaymentMock).toHaveBeenCalled();
     });
+
+    // A held authorisation on a PaymentIntent the merchant did not create with manual capture can only come from a
+    // per-method option overriding the merchant's policy (SB3-312). Nobody would capture it, so it is not a success.
+    test.each(['automatic', 'automatic_async'] as const)(
+      'should reject requires_capture when the PaymentIntent capture_method is %s, before any freeze or write',
+      async (captureMethod) => {
+        stubCartAndPayment();
+        jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockReturnValue(mockRetrievedPI({ status: 'requires_capture', capture_method: captureMethod }));
+        const updatePaymentMock = jest
+          .spyOn(DefaultPaymentService.prototype, 'updatePayment')
+          .mockReturnValue(Promise.resolve(mockGetPaymentResult));
+
+        await expect(
+          stripePaymentService.updatePaymentIntentStripeSuccessful('paymentId', 'paymentReference'),
+        ).rejects.toThrow('Invalid PaymentIntent: requires_capture without manual capture');
+
+        expect(updatePaymentMock).not.toHaveBeenCalled();
+        expect(CartClient.freezeCart).not.toHaveBeenCalled();
+        expect(Logger.log.warn).toHaveBeenCalledWith(
+          'updatePaymentIntentStripeSuccessful: requires_capture on a PaymentIntent without manual capture',
+          expect.objectContaining({ paymentIntentId: 'paymentId', captureMethod }),
+        );
+      },
+    );
 
     test('should write Authorization/Pending and return PENDING when the PaymentIntent is processing (async settlement)', async () => {
       stubCartAndPayment();
@@ -923,6 +1039,8 @@ describe('stripe-payment.service', () => {
   });
 
   describe('method createPaymentIntentStripe', () => {
+    beforeEach(() => mockCartPaymentReads());
+
     test('should createPaymentIntent successful', async () => {
       const getCartMock = jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(mockGetCartResult());
       const getCtCustomerMock = jest
@@ -947,6 +1065,26 @@ describe('stripe-payment.service', () => {
       expect(getPaymentAmountMock).toHaveBeenCalled();
       expect(stripeCreatePaymentIntentMock).toHaveBeenCalled();
       expect(handleCtPaymentCreationMock).toHaveBeenCalled();
+    });
+
+    // SB3-250: the one-time path shares stripeCustomerIdForPurchase; a shopper-written victim id is refused before
+    // any PaymentIntent exists.
+    test('a shopper-written victim Stripe customer is refused before any PaymentIntent is created (SB3-250)', async () => {
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(mockGetCartResult());
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue(mockCtCustomerData);
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(mockGetPaymentAmount);
+      (Stripe.prototype.customers.retrieve as jest.Mock).mockResolvedValue({
+        id: mockStripeCustomerId,
+        metadata: { ct_customer_id: 'victim-ct-customer-id' },
+      } as never);
+      const create = jest.spyOn(Stripe.prototype.paymentIntents, 'create');
+      const ctPayment = jest.spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation');
+
+      await expect(stripePaymentService.createPaymentIntent()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+      expect(Stripe.prototype.customers.retrieve).toHaveBeenCalledWith(mockStripeCustomerId);
+      expect(create).not.toHaveBeenCalled();
+      expect(ctPayment).not.toHaveBeenCalled();
     });
 
     test('should fail to create the payment intent', async () => {
@@ -990,6 +1128,8 @@ describe('stripe-payment.service', () => {
    *   2. the VALUES, via toEqual.
    */
   describe('createPaymentIntent — PaymentIntent params (release gate)', () => {
+    beforeEach(() => mockCartPaymentReads());
+
     type CreateParams = Stripe.PaymentIntentCreateParams;
 
     const BASE_KEYS = [
@@ -1120,7 +1260,7 @@ describe('stripe-payment.service', () => {
       expect(params.hooks).toEqual({ inputs: { tax: { calculation: 'taxcalc_123' } } });
     });
 
-    test('pins that frontend payment method options win over backend defaults', async () => {
+    test('pins that a client card.request_multicapture cannot replace the backend default', async () => {
       mockConfig({ stripeEnableMultiOperations: true });
       const createMock = arrangeCreatePaymentIntent();
 
@@ -1129,12 +1269,256 @@ describe('stripe-payment.service', () => {
       });
 
       expect(capturedParams(createMock).payment_method_options).toEqual({
-        card: { request_multicapture: 'never' },
+        card: { request_multicapture: 'if_available' },
       });
+    });
+
+    test('pins that the backend value wins when a kept storefront option shares its key with a backend default', async () => {
+      // The storefront filter keeps no card option today, so the test above cannot tell the merge order apart.
+      // This calls the merge directly with a kept option under the same key, so reverting the spread order fails.
+      mockConfig({ stripeEnableMultiOperations: true });
+      const merge = (
+        stripePaymentService as unknown as {
+          mergePaymentMethodOptions: (
+            options?: Record<string, Record<string, unknown>>,
+          ) => Stripe.PaymentIntentCreateParams.PaymentMethodOptions;
+        }
+      ).mergePaymentMethodOptions.bind(stripePaymentService);
+
+      expect(merge({ card: { request_multicapture: 'never', extra: 1 } })).toEqual({
+        card: { request_multicapture: 'if_available', extra: 1 },
+      });
+    });
+
+    test('pins the exact payment_method_options for the allowed PIX and Boleto options, with no warning', async () => {
+      // The creation idempotency key digests JSON.stringify of the params (ADR-030), so key order matters: a request
+      // that sends only allowed options must produce the same bytes as before the storefront filter existed.
+      mockConfig();
+      const createMock = arrangeCreatePaymentIntent();
+
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: { pix: { expires_after_seconds: 3600 }, boleto: { expires_after_days: 15 } },
+      });
+
+      expect(JSON.stringify(capturedParams(createMock).payment_method_options)).toBe(
+        '{"card":{},"pix":{"expires_after_seconds":3600},"boleto":{"expires_after_days":15}}',
+      );
+      expect(Logger.log.warn).not.toHaveBeenCalledWith(
+        'Removed payment method options a storefront request may not set.',
+        expect.anything(),
+      );
+    });
+  });
+
+  /**
+   * SB3-312: the POST /payments body comes from whoever holds the shopper's session. Only the allowlisted
+   * pairs reach Stripe; everything else is removed with a warning that names it, and the request goes on.
+   */
+  describe('createPaymentIntent — storefront payment method options', () => {
+    beforeEach(() => mockCartPaymentReads());
+
+    const REMOVED_WARNING = 'Removed payment method options a storefront request may not set.';
+
+    const mockConfig = (overrides: Partial<ReturnType<typeof Config.getConfig>> = {}) => {
+      jest.spyOn(Config, 'getConfig').mockReturnValue({
+        projectKey: 'test-project',
+        stripeCaptureMethod: 'automatic',
+        stripePaymentFlow: 'deferred',
+        ...overrides,
+      } as ReturnType<typeof Config.getConfig>);
+    };
+
+    const arrange = (cart = mockGetCartResult()) => {
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue(mockCtCustomerData);
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(mockGetPaymentAmount);
+      jest
+        .spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation')
+        .mockResolvedValue(mockGetPaymentResult.id);
+      return jest.spyOn(Stripe.prototype.paymentIntents, 'create').mockResolvedValue(mockStripeCreatePaymentResult);
+    };
+
+    const paramsOf = (createMock: ReturnType<typeof arrange>) =>
+      createMock.mock.calls[0][0] as Stripe.PaymentIntentCreateParams;
+
+    const removedWarning = () =>
+      (Logger.log.warn as jest.Mock).mock.calls.find(([message]) => message === REMOVED_WARNING)?.[1] as
+        | { cartId: string; removedCount: number; removed: string[] }
+        | undefined;
+
+    test('a card.capture_method manual does not reach Stripe, and the merchant capture policy stays', async () => {
+      mockConfig();
+      const createMock = arrange();
+
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: { card: { capture_method: 'manual' } },
+      });
+
+      expect(createMock).toHaveBeenCalled();
+      const params = paramsOf(createMock);
+      expect(params.capture_method).toBe('automatic');
+      expect(params.payment_method_options).toEqual({ card: {} });
+    });
+
+    test.each([
+      ['setup_future_usage', 'off_session'],
+      ['moto', true],
+      ['request_three_d_secure', 'any'],
+      ['request_overcapture', 'if_available'],
+      ['request_extended_authorization', 'if_available'],
+      ['request_incremental_authorization', 'if_available'],
+    ])('removes card.%s', async (option, value) => {
+      mockConfig();
+      const createMock = arrange();
+
+      await stripePaymentService.createPaymentIntent({ paymentMethodOptions: { card: { [option]: value } } });
+
+      expect(paramsOf(createMock).payment_method_options).toEqual({ card: {} });
+      expect(removedWarning()?.removed).toEqual([`card.${option}`]);
+    });
+
+    test('removes klarna.preferred_locale and leaves no klarna key', async () => {
+      mockConfig();
+      const createMock = arrange();
+
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: { klarna: { preferred_locale: 'de-DE' } },
+      });
+
+      expect(paramsOf(createMock).payment_method_options).not.toHaveProperty('klarna');
+      expect(paramsOf(createMock).payment_method_options).toEqual({ card: {} });
+    });
+
+    test.each([
+      ['a string', '3600'],
+      ['an object', { nested: 1 }],
+    ])('removes pix.expires_after_seconds given as %s', async (_kind, value) => {
+      mockConfig();
+      const createMock = arrange();
+
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: { pix: { expires_after_seconds: value } },
+      });
+
+      expect(paramsOf(createMock).payment_method_options).toEqual({ card: {} });
+      expect(removedWarning()?.removed).toEqual(['pix.expires_after_seconds']);
+    });
+
+    test('inherited names such as __proto__ and constructor match nothing and cause no error', async () => {
+      mockConfig();
+      const createMock = arrange();
+      const paymentMethodOptions = JSON.parse(
+        '{"__proto__":{"capture_method":"manual"},"constructor":{"prototype":1},"pix":{"hasOwnProperty":1,"expires_after_seconds":3600}}',
+      ) as Record<string, Record<string, unknown>>;
+
+      await expect(stripePaymentService.createPaymentIntent({ paymentMethodOptions })).resolves.toBeDefined();
+
+      expect(paramsOf(createMock).payment_method_options).toEqual({ card: {}, pix: { expires_after_seconds: 3600 } });
+      expect(({} as Record<string, unknown>).capture_method).toBeUndefined();
+      expect(removedWarning()?.removed).toEqual([
+        '__proto__.capture_method',
+        'constructor.prototype',
+        '(unrecognised name)',
+      ]);
+    });
+
+    // The route schema checks a method's value only for names its pattern matches, and a name with a line
+    // break escapes it: such a body answers 200 at the route and reaches the service as it is.
+    test.each([
+      ['null', null],
+      ['a string', 'manual'],
+      ['a number', 7],
+      ['a boolean', true],
+      ['a one-element array', ['manual']],
+    ])('a method whose value is %s is removed and the request still succeeds', async (_kind, value) => {
+      mockConfig();
+      const createMock = arrange();
+      const paymentMethodOptions = {
+        'a\nb': value,
+        pix: { expires_after_seconds: 3600 },
+      } as unknown as Record<string, Record<string, unknown>>;
+
+      await expect(stripePaymentService.createPaymentIntent({ paymentMethodOptions })).resolves.toBeDefined();
+
+      expect(paramsOf(createMock).payment_method_options).toEqual({ card: {}, pix: { expires_after_seconds: 3600 } });
+      expect(removedWarning()).toEqual({
+        cartId: expect.any(String),
+        removedCount: 1,
+        removed: ['(unrecognised name)'],
+      });
+    });
+
+    test('logs one warning with the cart id and the removed names, never their values', async () => {
+      mockConfig();
+      const cart = mockGetCartResult();
+      arrange(cart);
+
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: {
+          card: { capture_method: 'manual', setup_future_usage: 'off_session' },
+          pix: { expires_after_seconds: 3600 },
+        },
+      });
+
+      expect(Logger.log.warn).toHaveBeenCalledWith(REMOVED_WARNING, {
+        cartId: cart.id,
+        removedCount: 2,
+        removed: ['card.capture_method', 'card.setup_future_usage'],
+      });
+      const logged = JSON.stringify((Logger.log.warn as jest.Mock).mock.calls);
+      expect(logged).not.toContain('manual');
+      expect(logged).not.toContain('off_session');
+    });
+
+    test('caps the logged names at 20 and keeps only plain names of at most 64 characters per part', async () => {
+      mockConfig();
+      arrange();
+      const many = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`opt_${i}`, 1]));
+
+      await stripePaymentService.createPaymentIntent({ paymentMethodOptions: { card: many } });
+
+      expect(removedWarning()?.removedCount).toBe(25);
+      expect(removedWarning()?.removed).toHaveLength(20);
+
+      jest.mocked(Logger.log.warn).mockClear();
+      await stripePaymentService.createPaymentIntent({
+        paymentMethodOptions: {
+          card: { 'line\nbreak': 1, ['x'.repeat(65)]: 1 },
+          card_present: { request_incremental_authorization_support: true },
+        },
+      });
+
+      expect(removedWarning()?.removed).toEqual([
+        '(unrecognised name)',
+        '(unrecognised name)',
+        'card_present.request_incremental_authorization_support',
+      ]);
+    });
+
+    test('the allowlist holds no option that decides when or whether the money is collected', () => {
+      const chargePolicyOptions = [
+        'capture_method',
+        'setup_future_usage',
+        'moto',
+        'request_multicapture',
+        'request_overcapture',
+        'request_extended_authorization',
+        'request_incremental_authorization',
+        'request_three_d_secure',
+      ];
+
+      for (const [, options] of STOREFRONT_PAYMENT_METHOD_OPTIONS) {
+        for (const option of options) {
+          expect(chargePolicyOptions).not.toContain(option);
+        }
+      }
+      expect(STOREFRONT_PAYMENT_METHOD_OPTIONS.has('customer_balance')).toBe(false);
     });
   });
 
   describe('createPaymentIntent — per-cart behavior rules', () => {
+    beforeEach(() => mockCartPaymentReads());
+
     const mockConfigWithRules = (
       rules: Record<string, Record<string, unknown>> | undefined,
       overrides: Partial<ReturnType<typeof Config.getConfig>> = {},
@@ -1422,6 +1806,8 @@ describe('stripe-payment.service', () => {
    * eligible case AND the negatives that keep the rail off carts that did not earn it.
    */
   describe('createPaymentIntent — bank transfer (customer_balance)', () => {
+    beforeEach(() => mockCartPaymentReads());
+
     const mockBankTransferConfig = (
       rules: Record<string, Record<string, unknown>> | undefined,
       overrides: Partial<ReturnType<typeof Config.getConfig>> = {},
@@ -1673,12 +2059,12 @@ describe('stripe-payment.service', () => {
         await stripePaymentService.createPaymentIntent({
           paymentMethodOptions: {
             customer_balance: { funding_type: 'bank_transfer' },
-            klarna: { preferred_locale: 'de-DE' },
+            pix: { expires_after_seconds: 3600 },
           },
         });
 
-        expect(paramsOfBankTransfer(createMock).payment_method_options?.klarna).toEqual({
-          preferred_locale: 'de-DE',
+        expect(paramsOfBankTransfer(createMock).payment_method_options?.pix).toEqual({
+          expires_after_seconds: 3600,
         });
       });
     });
@@ -1796,11 +2182,9 @@ describe('stripe-payment.service', () => {
         expect(result.setupFutureUsage).toBe('off_session');
       });
 
-      test('captureMethod stays at the flat env var even when a rule sets it — known inconsistency', async () => {
-        // Deliberately pinned, not an oversight: ct-connect-stripe-checkout resolves captureMethod
-        // from the rule here and this connector does not. Resolving it would change behavior for
-        // carts that already match a rule, which is out of scope for the pi_first port. This test
-        // fails the day someone closes the gap, which is the moment to update it on purpose.
+      // FU-SB3-208-5: Stripe.js rejects a confirmation whose Elements capture_method differs from the
+      // PaymentIntent's, so this response must carry the capture method createPaymentIntent uses.
+      test("a matching rule's captureMethod reaches the response and the log, as it reaches the PaymentIntent", async () => {
         mockConfigElementConfig({
           stripeCaptureMethod: 'automatic',
           stripePaymentBehaviorRules: { DE: { captureMethod: 'manual' } },
@@ -1809,7 +2193,39 @@ describe('stripe-payment.service', () => {
 
         const result = await stripePaymentService.initializeCartPayment('paymentElement');
 
+        expect(result.captureMethod).toBe('manual');
+        expect(Logger.log.info).toHaveBeenCalledWith(
+          'Cart and paymentElement config retrieved.',
+          expect.objectContaining({ stripeCaptureMethod: 'manual', behaviorRuleApplied: true }),
+        );
+      });
+
+      test('a non-matching rule leaves captureMethod at the global value', async () => {
+        mockConfigElementConfig({
+          stripeCaptureMethod: 'automatic',
+          stripePaymentBehaviorRules: { MX: { captureMethod: 'manual' } },
+        });
+        arrangeConfigElement(mockGetCartWithCountry('DE'));
+
+        const result = await stripePaymentService.initializeCartPayment('paymentElement');
+
         expect(result.captureMethod).toBe('automatic');
+      });
+
+      test('a rule selected by the billing country sets captureMethod but not flowType, as on the PaymentIntent', async () => {
+        // captureMethod comes from the bounded half and flowType from the trusted half of
+        // resolveCartBehavior, the same halves createPaymentIntent reads them from (KI-046, KI-048).
+        mockConfigElementConfig({
+          stripeCaptureMethod: 'automatic',
+          stripePaymentFlow: 'deferred',
+          stripePaymentBehaviorRules: { DE: { captureMethod: 'manual', flowType: 'pi_first' } },
+        });
+        arrangeConfigElement(mockGetCartWithBillingCountryOnly('DE'));
+
+        const result = await stripePaymentService.initializeCartPayment('paymentElement');
+
+        expect(result.captureMethod).toBe('manual');
+        expect(result.flowType).toBe('deferred');
       });
     });
   });
@@ -2215,6 +2631,41 @@ describe('stripe-payment.service', () => {
 
         // No in-process retry: 503 is not the 409 race createOrderPinned resolves.
         expect(createOrderSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // SB3-287: the REAL rejection the shipped commercetools client produces, end to end through
+      // processStripeEvent. A rejection is the webhook answering non-2xx (Stripe redelivers); a resolution is 200
+      // (never redelivered). A 500, a 504, a network failure (a plain `{ body, error }` object with status 0, not
+      // an Error) and the client's request timeout (an HttpError with no status) used to resolve, leaving a
+      // captured payment with no order.
+      describe('real commercetools client rejections (SB3-287)', () => {
+        const { captureRealCtRejection } =
+          jest.requireActual<typeof import('../utils/real-ct-errors')>('../utils/real-ct-errors');
+
+        test.each(['500', '504', 'socket-reset', 'conn-refused', 'timeout', '503'] as const)(
+          'a transient %s is re-thrown as PaidWithoutOrderError so Stripe redelivers',
+          async (shape) => {
+            const createOrderSpy = await runWithOrderCreationError((await captureRealCtRejection(shape)) as Error);
+
+            await expect(
+              stripePaymentService.processStripeEvent(mockEvent__paymentIntent_succeeded_captureMethodManual),
+            ).rejects.toThrow('payment_intent.succeeded failed to create the order');
+            expect(createOrderSpy).toHaveBeenCalledTimes(1);
+          },
+        );
+
+        test('a validation 400 stays terminal: logged as paid-without-order and answered 200, no poison-retry', async () => {
+          const createOrderSpy = await runWithOrderCreationError((await captureRealCtRejection('400')) as Error);
+
+          await expect(
+            stripePaymentService.processStripeEvent(mockEvent__paymentIntent_succeeded_captureMethodManual),
+          ).resolves.not.toThrow();
+          expect(createOrderSpy).toHaveBeenCalledTimes(1);
+          expect(Logger.log.error).toHaveBeenCalledWith(
+            expect.stringContaining('terminal error, NOT retrying'),
+            expect.objectContaining({ ctCartId: validatedCart.id }),
+          );
+        });
       });
 
       test('a failing updateCartAddress does NOT lose the order — it is created from the original cart (SB3-227 Fix 1)', async () => {
@@ -3116,12 +3567,19 @@ describe('stripe-payment.service', () => {
      * one change: removing the freeze without the amount check would trade a stuck cart for an
      * underpayment window, because the PaymentIntent keeps the total it was created with.
      */
-    const matchingPayment = { ...mockGetPaymentResult, interfaceId: 'paymentId' };
+    // A Payment this connector created (its paymentInterface, its API client as creator): a confirmation refuses any
+    // other, whatever the multi-account mode (ADR-008 Addendum).
+    const matchingPayment = {
+      ...mockGetPaymentResult,
+      interfaceId: 'paymentId',
+      paymentMethodInfo: { ...mockGetPaymentResult.paymentMethodInfo, paymentInterface: 'stripe' },
+      createdBy: { clientId: Config.getConfig().clientId },
+    };
 
     const arrangeConfirm = (cartAmount = matchingPayment.amountPlanned) => {
-      jest
-        .spyOn(DefaultCartService.prototype, 'getCart')
-        .mockResolvedValue({ ...mockGetCartResult(), totalPrice: cartAmount, taxedPrice: undefined } as Cart);
+      // The PaymentIntent names the session's cart, as every PaymentIntent the connector creates does (KI-076).
+      const cart = { ...mockGetCartResult(), totalPrice: cartAmount, taxedPrice: undefined } as Cart;
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
       jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue(matchingPayment);
       jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue({} as Payment);
       jest.spyOn(Stripe.prototype.paymentIntents, 'retrieve').mockResolvedValue({
@@ -3129,11 +3587,13 @@ describe('stripe-payment.service', () => {
         status: 'succeeded',
         amount: matchingPayment.amountPlanned.centAmount,
         currency: matchingPayment.amountPlanned.currencyCode.toLowerCase(),
+        metadata: { ...mockStripeRetrievePaymentResult.metadata, cart_id: cart.id },
       } as Stripe.Response<Stripe.PaymentIntent>);
       return jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
     };
 
     test('does NOT freeze the cart when the PaymentIntent is created', async () => {
+      mockCartPaymentReads();
       // Under pi_first this runs on page mount. Freezing here left abandoned carts unusable forever.
       const freeze = jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
       jest.spyOn(Config, 'getConfig').mockReturnValue({
@@ -3199,6 +3659,7 @@ describe('stripe-payment.service', () => {
         status: 'succeeded',
         amount: matchingPayment.amountPlanned.centAmount,
         currency: matchingPayment.amountPlanned.currencyCode.toLowerCase(),
+        metadata: { ...mockStripeRetrievePaymentResult.metadata, cart_id: paidCart.id },
       } as Stripe.Response<Stripe.PaymentIntent>);
       // The failure mode being guarded: if anything here calls getPaymentAmount again, it throws.
       const paymentAmount = jest
@@ -3215,11 +3676,12 @@ describe('stripe-payment.service', () => {
       // commercetools charges taxedPrice.totalGross once tax exists; comparing against totalPrice
       // there would reject every taxed cart.
       const gross = { centAmount: matchingPayment.amountPlanned.centAmount, currencyCode: 'GBP' };
-      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue({
+      const taxedCart = {
         ...mockGetCartResult(),
         totalPrice: { centAmount: 1, currencyCode: 'GBP' },
         taxedPrice: { totalGross: gross },
-      } as unknown as Cart);
+      } as unknown as Cart;
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(taxedCart);
       jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue(matchingPayment);
       jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue({} as Payment);
       jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
@@ -3228,6 +3690,7 @@ describe('stripe-payment.service', () => {
         status: 'succeeded',
         amount: gross.centAmount,
         currency: 'gbp',
+        metadata: { ...mockStripeRetrievePaymentResult.metadata, cart_id: taxedCart.id },
       } as Stripe.Response<Stripe.PaymentIntent>);
 
       await expect(
@@ -3285,424 +3748,6 @@ describe('stripe-payment.service', () => {
     });
   });
 
-  describe('method processStripeEventRefundFailed', () => {
-    /**
-     * charge.refunded writes Refund/Success when the Refund is CREATED. On a delayed rail that is not
-     * the same as succeeded — measured 2026-08-05, a bank-transfer refund is created 'pending'. These
-     * tests cover the correction that was previously missing entirely.
-     */
-    const makeRefundEvent = (overrides: Partial<Stripe.Refund> = {}): Stripe.Event =>
-      ({
-        id: 'evt_refund_1',
-        type: 'refund.updated',
-        data: {
-          object: {
-            id: 'pyr_1',
-            object: 'refund',
-            amount: 5000,
-            currency: 'eur',
-            status: 'failed',
-            failure_reason: 'insufficient_funds',
-            metadata: { ct_payment_id: 'ct-pay-1' },
-            ...overrides,
-          },
-        },
-      }) as unknown as Stripe.Event;
-
-    test('writes Refund/Failure so a rejected refund stops reading as successful', async () => {
-      const updateMock = jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue({} as Payment);
-
-      await stripePaymentService.processStripeEventRefundFailed(makeRefundEvent());
-
-      expect(updateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: 'ct-pay-1',
-          transaction: expect.objectContaining({
-            type: 'Refund',
-            state: 'Failure',
-            interactionId: 'pyr_1',
-            amount: { centAmount: 5000, currencyCode: 'EUR' },
-          }),
-        }),
-      );
-    });
-
-    test('routes on the refund metadata, since a Refund does not inherit PaymentIntent metadata', async () => {
-      // Measured: a real refund.updated carries metadata: {}. refundPayment stamps the id at creation;
-      // without that stamp there is nothing to route on.
-      const updateMock = jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue({} as Payment);
-
-      await stripePaymentService.processStripeEventRefundFailed(makeRefundEvent({ metadata: {} }));
-
-      expect(updateMock).not.toHaveBeenCalled();
-    });
-
-    test('rethrows a commercetools failure instead of returning 200', async () => {
-      // Swallowing here would stop Stripe redelivering, leaving the payment claiming a refund that
-      // never happened. Deliberately unlike processStripeEventRefunded (KI-031).
-      jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockRejectedValue(new Error('CT down'));
-
-      await expect(stripePaymentService.processStripeEventRefundFailed(makeRefundEvent())).rejects.toThrow('CT down');
-    });
-
-    test('carries the canceled status through as a failure too', async () => {
-      const updateMock = jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue({} as Payment);
-
-      await stripePaymentService.processStripeEventRefundFailed(makeRefundEvent({ status: 'canceled' }));
-
-      expect(updateMock).toHaveBeenCalledWith(
-        expect.objectContaining({ transaction: expect.objectContaining({ state: 'Failure' }) }),
-      );
-    });
-  });
-
-  describe('method processStripeEventRefunded', () => {
-    test('should process refund event successfully and update payment with refund details', async () => {
-      const mockEvent: Stripe.Event = {
-        id: 'evt_refund_123',
-        object: 'event',
-        type: 'charge.refunded',
-        created: Date.now(),
-        api_version: '2024-04-10',
-        livemode: false,
-        pending_webhooks: 0,
-        request: null,
-        data: {
-          object: {
-            id: 'ch_123',
-            object: 'charge',
-            amount: 50000,
-            currency: 'usd',
-            created: Date.now(),
-          } as Stripe.Charge,
-        },
-      } as Stripe.Event;
-
-      const mockUpdateData = {
-        id: 'paymentId',
-        pspReference: 'ch_123',
-        paymentMethod: 'card',
-        transactions: [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: { centAmount: 50000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-        ],
-      };
-
-      const mockRefund = {
-        id: 're_123',
-        amount: 50000,
-        currency: 'usd',
-        charge: 'ch_123',
-        created: Date.now(),
-        status: 'succeeded',
-      } as Stripe.Refund;
-
-      const mockStripeEventConverter = jest
-        .spyOn(StripeEventConverter.prototype, 'convert')
-        .mockReturnValue(mockUpdateData);
-
-      const mockRefundsList = jest.spyOn(Stripe.prototype.refunds, 'list').mockResolvedValue({
-        data: [mockRefund],
-        has_more: false,
-        object: 'list',
-        url: '/v1/refunds',
-      } as Stripe.ApiList<Stripe.Refund> as Stripe.Response<Stripe.ApiList<Stripe.Refund>>);
-
-      const updatePaymentMock = jest
-        .spyOn(DefaultPaymentService.prototype, 'updatePayment')
-        .mockReturnValue(Promise.resolve(mockGetPaymentResult));
-
-      await stripePaymentService.processStripeEventRefunded(mockEvent);
-
-      expect(mockStripeEventConverter).toHaveBeenCalledWith(mockEvent);
-      expect(mockRefundsList).toHaveBeenCalledWith({
-        charge: 'ch_123' as string,
-        created: {
-          gte: mockEvent.data.object.created as number,
-        },
-        limit: 2,
-      });
-      expect(updatePaymentMock).toHaveBeenCalledTimes(1);
-
-      // Verify the refund details were updated correctly
-      const updateCall = updatePaymentMock.mock.calls[0][0];
-      expect(updateCall.pspReference).toBe('re_123');
-      expect(updateCall.transaction?.interactionId).toBe('re_123');
-      expect(updateCall.transaction?.amount.centAmount).toBe(50000);
-      expect(updateCall.transaction?.amount.currencyCode).toBe('USD');
-    });
-
-    test('should handle case when no refund is found for charge', async () => {
-      const mockEvent: Stripe.Event = {
-        id: 'evt_refund_123',
-        object: 'event',
-        type: 'charge.refunded',
-        created: Date.now(),
-        api_version: '2024-04-10',
-        livemode: false,
-        pending_webhooks: 0,
-        request: null,
-        data: {
-          object: {
-            id: 'ch_123',
-            object: 'charge',
-            amount: 50000,
-            currency: 'usd',
-            created: Date.now(),
-          } as Stripe.Charge,
-        },
-      } as Stripe.Event;
-
-      const mockUpdateData = {
-        id: 'paymentId',
-        pspReference: 'ch_123',
-        paymentMethod: 'card',
-        transactions: [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: { centAmount: 50000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-        ],
-      };
-
-      const mockStripeEventConverter = jest
-        .spyOn(StripeEventConverter.prototype, 'convert')
-        .mockReturnValue(mockUpdateData);
-
-      const mockRefundsList = jest.spyOn(Stripe.prototype.refunds, 'list').mockResolvedValue({
-        data: [], // No refunds found
-        has_more: false,
-        object: 'list',
-        url: '/v1/refunds',
-      } as Stripe.ApiList<Stripe.Refund> as Stripe.Response<Stripe.ApiList<Stripe.Refund>>);
-
-      const updatePaymentMock = jest
-        .spyOn(DefaultPaymentService.prototype, 'updatePayment')
-        .mockReturnValue(Promise.resolve(mockGetPaymentResult));
-
-      await stripePaymentService.processStripeEventRefunded(mockEvent);
-
-      expect(mockStripeEventConverter).toHaveBeenCalledWith(mockEvent);
-      expect(mockRefundsList).toHaveBeenCalled();
-      expect(updatePaymentMock).not.toHaveBeenCalled();
-      expect(Logger.log.warn).toHaveBeenCalledWith('No refund found for charge', { chargeId: 'ch_123' });
-    });
-
-    test('should handle multiple transactions in updateData', async () => {
-      const mockEvent: Stripe.Event = {
-        id: 'evt_refund_123',
-        object: 'event',
-        type: 'charge.refunded',
-        created: Date.now(),
-        api_version: '2024-04-10',
-        livemode: false,
-        pending_webhooks: 0,
-        request: null,
-        data: {
-          object: {
-            id: 'ch_123',
-            object: 'charge',
-            amount: 50000,
-            currency: 'usd',
-            created: Date.now(),
-          } as Stripe.Charge,
-        },
-      } as Stripe.Event;
-
-      const mockUpdateData = {
-        id: 'paymentId',
-        pspReference: 'ch_123',
-        paymentMethod: 'card',
-        transactions: [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: { centAmount: 50000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.PENDING,
-            amount: { centAmount: 25000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-        ],
-      };
-
-      const mockRefund = {
-        id: 're_123',
-        amount: 50000,
-        currency: 'usd',
-        charge: 'ch_123',
-        created: Date.now(),
-        status: 'succeeded',
-      } as Stripe.Refund;
-
-      const mockStripeEventConverter = jest
-        .spyOn(StripeEventConverter.prototype, 'convert')
-        .mockReturnValue(mockUpdateData);
-
-      const mockRefundsList = jest.spyOn(Stripe.prototype.refunds, 'list').mockResolvedValue({
-        data: [mockRefund],
-        has_more: false,
-        object: 'list',
-        url: '/v1/refunds',
-      } as Stripe.ApiList<Stripe.Refund> as Stripe.Response<Stripe.ApiList<Stripe.Refund>>);
-
-      const updatePaymentMock = jest
-        .spyOn(DefaultPaymentService.prototype, 'updatePayment')
-        .mockReturnValue(Promise.resolve(mockGetPaymentResult));
-
-      await stripePaymentService.processStripeEventRefunded(mockEvent);
-
-      expect(mockStripeEventConverter).toHaveBeenCalledWith(mockEvent);
-      expect(mockRefundsList).toHaveBeenCalled();
-      expect(updatePaymentMock).toHaveBeenCalledTimes(2); // Called for each transaction
-
-      // Verify both transactions were updated with refund details
-      const updateCalls = updatePaymentMock.mock.calls;
-      expect(updateCalls[0][0].pspReference).toBe('re_123');
-      expect(updateCalls[0][0].transaction?.interactionId).toBe('re_123');
-      expect(updateCalls[0][0].transaction?.amount.centAmount).toBe(50000);
-
-      expect(updateCalls[1][0].pspReference).toBe('re_123');
-      expect(updateCalls[1][0].transaction?.interactionId).toBe('re_123');
-      expect(updateCalls[1][0].transaction?.amount.centAmount).toBe(50000);
-    });
-
-    test('should handle error during refund processing gracefully', async () => {
-      const mockEvent: Stripe.Event = {
-        id: 'evt_refund_123',
-        object: 'event',
-        type: 'charge.refunded',
-        created: Date.now(),
-        api_version: '2024-04-10',
-        livemode: false,
-        pending_webhooks: 0,
-        request: null,
-        data: {
-          object: {
-            id: 'ch_123',
-            object: 'charge',
-            amount: 50000,
-            currency: 'usd',
-            created: Date.now(),
-          } as Stripe.Charge,
-        },
-      } as Stripe.Event;
-
-      const mockUpdateData = {
-        id: 'paymentId',
-        pspReference: 'ch_123',
-        paymentMethod: 'card',
-        transactions: [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: { centAmount: 50000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-        ],
-      };
-
-      const mockStripeEventConverter = jest
-        .spyOn(StripeEventConverter.prototype, 'convert')
-        .mockReturnValue(mockUpdateData);
-
-      const mockRefundsList = jest
-        .spyOn(Stripe.prototype.refunds, 'list')
-        .mockRejectedValue(new Error('Stripe API error'));
-
-      const updatePaymentMock = jest
-        .spyOn(DefaultPaymentService.prototype, 'updatePayment')
-        .mockReturnValue(Promise.resolve(mockGetPaymentResult));
-
-      await stripePaymentService.processStripeEventRefunded(mockEvent);
-
-      expect(mockStripeEventConverter).toHaveBeenCalledWith(mockEvent);
-      expect(mockRefundsList).toHaveBeenCalled();
-      expect(updatePaymentMock).not.toHaveBeenCalled();
-      expect(Logger.log.error).toHaveBeenCalledWith('Error processing refund notification', {
-        error: expect.objectContaining({ name: 'Error', message: 'Stripe API error' }),
-      });
-    });
-
-    test('should handle error during payment update gracefully', async () => {
-      const mockEvent: Stripe.Event = {
-        id: 'evt_refund_123',
-        object: 'event',
-        type: 'charge.refunded',
-        created: Date.now(),
-        api_version: '2024-04-10',
-        livemode: false,
-        pending_webhooks: 0,
-        request: null,
-        data: {
-          object: {
-            id: 'ch_123',
-            object: 'charge',
-            amount: 50000,
-            currency: 'usd',
-            created: Date.now(),
-          } as Stripe.Charge,
-        },
-      } as Stripe.Event;
-
-      const mockUpdateData = {
-        id: 'paymentId',
-        pspReference: 'ch_123',
-        paymentMethod: 'card',
-        transactions: [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: { centAmount: 50000, currencyCode: 'USD' },
-            interactionId: 'ch_123',
-          },
-        ],
-      };
-
-      const mockRefund = {
-        id: 're_123',
-        amount: 50000,
-        currency: 'usd',
-        charge: 'ch_123',
-        created: Date.now(),
-        status: 'succeeded',
-      } as Stripe.Refund;
-
-      const mockStripeEventConverter = jest
-        .spyOn(StripeEventConverter.prototype, 'convert')
-        .mockReturnValue(mockUpdateData);
-
-      const mockRefundsList = jest.spyOn(Stripe.prototype.refunds, 'list').mockResolvedValue({
-        data: [mockRefund],
-        has_more: false,
-        object: 'list',
-        url: '/v1/refunds',
-      } as Stripe.ApiList<Stripe.Refund> as Stripe.Response<Stripe.ApiList<Stripe.Refund>>);
-
-      const updatePaymentMock = jest
-        .spyOn(DefaultPaymentService.prototype, 'updatePayment')
-        .mockRejectedValue(new Error('Payment update failed'));
-
-      await stripePaymentService.processStripeEventRefunded(mockEvent);
-
-      expect(mockStripeEventConverter).toHaveBeenCalledWith(mockEvent);
-      expect(mockRefundsList).toHaveBeenCalled();
-      expect(updatePaymentMock).toHaveBeenCalled();
-      expect(Logger.log.error).toHaveBeenCalledWith('Error processing refund notification', {
-        error: expect.objectContaining({ name: 'Error', message: 'Payment update failed' }),
-      });
-    });
-  });
-
   describe('method createOrder', () => {
     test('should create an order and update the payment intent and subscription metadata', async () => {
       const mockCreateOrder = jest.spyOn(OrderClient, 'createOrderFromCart').mockResolvedValue(orderMock);
@@ -3716,6 +3761,12 @@ describe('stripe-payment.service', () => {
   });
 
   describe('method processSubscriptionEventPaid', () => {
+    // SB3-250: the customer-ownership guard has its own suite (order-creation spec); these tests are about what
+    // follows it, so the paying Stripe customer is the order's customer here.
+    beforeEach(() => {
+      jest.spyOn(StripeSubscriptionService.prototype as never, 'paidByOwner').mockResolvedValue(true as never);
+    });
+
     test('should process subscription invoice.paid successfully updating the payment state', async () => {
       const mockEvent: Stripe.Event = mockEvent__invoice_paid__Expanded_Paymnet_intent__amount_paid;
       const mockedCart = mockGetCartResult();
@@ -3829,7 +3880,7 @@ describe('stripe-payment.service', () => {
 
       await subscriptionService.processSubscriptionEventPaid(mockEvent);
 
-      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id);
+      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id, {});
       expect(spiedPaymentMock).toHaveBeenCalled();
       expect(spiedFindPaymentInterfaceIdMock).toHaveBeenCalled();
       expect(spiedHasTransactionInState).toHaveBeenCalledWith({
@@ -3847,6 +3898,7 @@ describe('stripe-payment.service', () => {
           transactions: expect.any(Array),
         }),
         'Paid',
+        {},
       );
 
       expect(spiedUpdatePaymentMock).toHaveBeenCalled();
@@ -3893,7 +3945,7 @@ describe('stripe-payment.service', () => {
 
       await subscriptionService.processSubscriptionEventPaid(mockEvent);
 
-      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id);
+      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith((mockEvent.data.object as Stripe.Invoice).id, {});
       expect(spiedPaymentMock).toHaveBeenCalled();
       expect(spiedFindPaymentInterfaceIdMock).toHaveBeenCalled();
       expect(spiedHasTransactionInState).toHaveBeenCalledWith({
@@ -4008,9 +4060,10 @@ describe('stripe-payment.service', () => {
     test('should process subscription invoice.payment_failed successfully creating an update in the failed payment', async () => {
       const mockEvent: Stripe.Event = mockEvent__invoice_paid__Expanded_Paymnet_intent__amount_paid;
       const mockedCart = mockGetCartResult();
+      // A failed invoice is still open in Stripe; a paid one has no failure to record (late events, SB3-292).
       const spiedStripeInvoiceExpandedMock = jest
         .spyOn(CtPaymentCreationService.prototype, 'getStripeInvoiceExpanded')
-        .mockReturnValue(Promise.resolve(mockStripeInvoicesRetrievedExpanded));
+        .mockReturnValue(Promise.resolve({ ...mockStripeInvoicesRetrievedExpanded, status: 'open' }));
       const spiedPaymentMock = jest
         .spyOn(DefaultPaymentService.prototype, 'getPayment')
         .mockReturnValue(Promise.resolve(mockGetPaymentResult));
@@ -4131,6 +4184,12 @@ describe('stripe-payment.service', () => {
   });
 
   describe('method processSubscriptionEventChargedRefund', () => {
+    // SB3-250: the customer-ownership guard has its own suite (order-creation spec); these tests are about what
+    // follows it, so the paying Stripe customer is the order's customer here.
+    beforeEach(() => {
+      jest.spyOn(StripeSubscriptionService.prototype as never, 'paidByOwner').mockResolvedValue(true as never);
+    });
+
     test('should process subscription charge.succeeded successfully creating an update in the payment', async () => {
       // Use the correct mock event type for processSubscriptionEventCharged (charge.succeeded)
       const mockEvent: Stripe.Event = mockEvent__charge_succeeded__with_invoice;
@@ -4162,7 +4221,7 @@ describe('stripe-payment.service', () => {
 
       // The charge event contains invoice ID as string, which is used to retrieve the expanded invoice
       const mockedCharge = mockEvent.data.object as Stripe.Charge;
-      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith(mockedCharge.invoice);
+      expect(spiedStripeInvoiceExpandedMock).toHaveBeenCalledWith(mockedCharge.invoice, {});
 
       // The expanded invoice contains the subscription with metadata
       const mockedSubscription = (mockStripeInvoicesRetrievedExpanded as unknown as StripeInvoiceExpanded).parent
@@ -4511,6 +4570,2640 @@ describe('stripe-payment.service', () => {
 
       // Verify returned cart is the original cart unchanged
       expect(result).toEqual(mockCart);
+    });
+  });
+});
+
+/**
+ * SB3-208 (ADR-030): every Stripe write of this service carries a key derived from what it acts on,
+ * so a retry is deduplicated by Stripe and a legitimately different request gets a key of its own.
+ */
+describe('stripe-payment.service — derived idempotency keys', () => {
+  const opts: StripePaymentServiceOptions = {
+    ctCartService: paymentSDK.ctCartService,
+    ctPaymentService: paymentSDK.ctPaymentService,
+    ctOrderService: paymentSDK.ctOrderService,
+  };
+  const stripePaymentService: StripePaymentService = new StripePaymentService(opts);
+
+  type CtPayment = typeof mockGetPaymentResult;
+  type CtTransaction = CtPayment['transactions'][number];
+
+  const transaction = (type: CtTransaction['type'], state: CtTransaction['state']): CtTransaction => ({
+    id: `${type}-${state}-${Math.random()}`,
+    type,
+    state,
+    amount: { type: 'centPrecision', currencyCode: 'USD', centAmount: 500, fractionDigits: 2 },
+  });
+
+  const paymentWith = (transactions: CtTransaction[], overrides: Partial<CtPayment> = {}): CtPayment => ({
+    ...mockGetPaymentResult,
+    id: 'ct-payment-1',
+    interfaceId: 'pi_1',
+    amountPlanned: { type: 'centPrecision', currencyCode: 'USD', centAmount: 1000, fractionDigits: 2 },
+    transactions,
+    ...overrides,
+  });
+
+  const keyOf = (mock: { mock: { calls: unknown[][] } }, call = 0, argument = 2) =>
+    (mock.mock.calls[call][argument] as { idempotencyKey: string }).idempotencyKey;
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+    // SB3-250: a purchase checks the stored Stripe customer in Stripe before using it; this is that customer.
+    Stripe.prototype.customers = {
+      retrieve: jest
+        .fn()
+        .mockResolvedValue({ id: mockStripeCustomerId, metadata: { ct_customer_id: mockCtCustomerId } }),
+    } as unknown as Stripe.CustomersResource;
+    jest.spyOn(Context, 'getCartIdFromContext').mockReturnValue('session-cart-id');
+    Stripe.prototype.paymentIntents = {
+      create: jest.fn(),
+      update: jest.fn(),
+      cancel: jest.fn(),
+      capture: jest.fn(),
+      retrieve: jest.fn(),
+    } as unknown as Stripe.PaymentIntentsResource;
+    Stripe.prototype.refunds = { create: jest.fn() } as unknown as Stripe.RefundsResource;
+    Stripe.prototype.subscriptions = { update: jest.fn() } as unknown as Stripe.SubscriptionsResource;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('capture', () => {
+    const arrangeCapture = () => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      jest
+        .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+        .mockResolvedValue({ ...mockStripeCapturePaymentResult, amount_received: 0 });
+      return jest.spyOn(Stripe.prototype.paymentIntents, 'capture').mockResolvedValue(mockStripeCapturePaymentResult);
+    };
+
+    test('keys on the payment, the amount, the Charge transactions recorded and the authorization state', async () => {
+      const capture = arrangeCapture();
+
+      await stripePaymentService.capturePayment({
+        payment: paymentWith([transaction('Authorization', 'Success')]),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+
+      expect(keyOf(capture)).toBe('capture-ct-payment-1-500-0-p0s1f0');
+    });
+
+    test('a second partial capture of the same amount, after the first is recorded, gets another key', async () => {
+      const capture = arrangeCapture();
+
+      await stripePaymentService.capturePayment({
+        payment: paymentWith([transaction('Authorization', 'Success')]),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+      await stripePaymentService.capturePayment({
+        payment: paymentWith([transaction('Authorization', 'Success'), transaction('Charge', 'Success')]),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+
+      expect(keyOf(capture, 1)).toBe('capture-ct-payment-1-500-1-p0s1f0');
+      expect(keyOf(capture, 1)).not.toBe(keyOf(capture, 0));
+    });
+
+    test('Authorization Pending -> Success (same transaction, state changed in place) changes the key', async () => {
+      const capture = arrangeCapture();
+      const authorization = transaction('Authorization', 'Pending');
+
+      await stripePaymentService.capturePayment({
+        payment: paymentWith([authorization]),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+      await stripePaymentService.capturePayment({
+        payment: paymentWith([{ ...authorization, state: 'Success' }]),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+
+      expect(keyOf(capture, 0)).toBe('capture-ct-payment-1-500-0-p1s0f0');
+      expect(keyOf(capture, 1)).toBe('capture-ct-payment-1-500-0-p0s1f0');
+    });
+
+    test('a retry with no state change keeps the key', async () => {
+      const capture = arrangeCapture();
+      const payment = paymentWith([transaction('Authorization', 'Success')]);
+
+      await stripePaymentService.capturePayment({ payment, amount: { centAmount: 500, currencyCode: 'USD' } });
+      await stripePaymentService.capturePayment({ payment, amount: { centAmount: 500, currencyCode: 'USD' } });
+
+      expect(keyOf(capture, 1)).toBe(keyOf(capture, 0));
+    });
+  });
+
+  describe('cancel', () => {
+    test('keys on the payment and the authorization state', async () => {
+      const cancel = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'cancel')
+        .mockResolvedValue(mockStripeCancelPaymentResult);
+
+      await stripePaymentService.cancelPayment({ payment: paymentWith([transaction('Authorization', 'Success')]) });
+
+      expect(cancel).toHaveBeenCalledWith('pi_1', {}, { idempotencyKey: 'cancel-ct-payment-1-p0s1f0' });
+    });
+
+    test('the authorization state changing gives another key; a retry with no state change keeps it', async () => {
+      const cancel = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'cancel')
+        .mockResolvedValue(mockStripeCancelPaymentResult);
+      const authorization = transaction('Authorization', 'Pending');
+
+      await stripePaymentService.cancelPayment({ payment: paymentWith([authorization]) });
+      await stripePaymentService.cancelPayment({ payment: paymentWith([authorization]) });
+      await stripePaymentService.cancelPayment({ payment: paymentWith([{ ...authorization, state: 'Success' }]) });
+
+      expect(keyOf(cancel, 1)).toBe(keyOf(cancel, 0));
+      expect(keyOf(cancel, 2)).not.toBe(keyOf(cancel, 0));
+    });
+  });
+
+  describe('refund', () => {
+    test('keeps its exact current format', async () => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+      await stripePaymentService.refundPayment({
+        payment: paymentWith([transaction('Charge', 'Success'), transaction('Refund', 'Success')]),
+        amount: { centAmount: 300, currencyCode: 'USD' },
+      });
+
+      expect(keyOf(refund, 0, 1)).toBe('refund-ct-payment-1-300-1');
+    });
+  });
+
+  describe('payment (PaymentIntent creation)', () => {
+    const arrangeCreate = ({
+      cartPayments = [] as CtPayment[],
+      amount = mockGetPaymentAmount,
+      paymentIntentId = 'pi_new',
+    } = {}) => {
+      jest.spyOn(Context, 'getCartIdFromContext').mockReturnValue('session-cart-id');
+      jest.spyOn(Config, 'getConfig').mockReturnValue({
+        projectKey: 'test-project',
+        stripeCaptureMethod: 'automatic',
+        stripePaymentFlow: 'deferred',
+      } as ReturnType<typeof Config.getConfig>);
+      const cart = {
+        ...mockGetCartResult(),
+        id: 'cart-1',
+        version: 3,
+        paymentInfo: { payments: cartPayments.map((p) => ({ id: p.id, typeId: 'payment' as const })) },
+      };
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue(mockCtCustomerData);
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(amount);
+      jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockImplementation(async ({ id }) => {
+        const found = cartPayments.find((p) => p.id === id);
+        if (!found) throw new Error(`payment ${id} not found`);
+        return found;
+      });
+      const handleCreation = jest
+        .spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation')
+        .mockResolvedValue('ct-payment-new');
+      const updateMetadata = jest
+        .spyOn(CtPaymentCreationService.prototype, 'updatePaymentMetadata')
+        .mockResolvedValue(undefined);
+      const create = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'create')
+        .mockResolvedValue({ ...mockStripeCreatePaymentResult, id: paymentIntentId });
+      // The resource's create is already a mock, so spyOn returns that same mock: forget an earlier arrange's calls.
+      create.mockClear();
+      return { cart, create, handleCreation, updateMetadata };
+    };
+
+    test('keys on the cart, the ended attempts and a digest of the params, with no cart version', async () => {
+      const { create } = arrangeCreate();
+
+      await stripePaymentService.createPaymentIntent();
+      await stripePaymentService.createPaymentIntent();
+
+      expect(keyOf(create, 0, 1)).toMatch(/^payment-intent-cart-1-0-[0-9a-f]{32}$/);
+      expect(keyOf(create, 1, 1)).toBe(keyOf(create, 0, 1));
+    });
+
+    test('a new attempt after a cancelled or failed one (Authorization Failure) gets another key', async () => {
+      const first = arrangeCreate();
+      await stripePaymentService.createPaymentIntent();
+      const firstKey = keyOf(first.create, 0, 1);
+      jest.restoreAllMocks();
+
+      const ended = paymentWith([transaction('Authorization', 'Failure')], {
+        id: 'ct-payment-ended',
+        interfaceId: 'pi_old',
+      });
+      const second = arrangeCreate({ cartPayments: [ended] });
+      await stripePaymentService.createPaymentIntent();
+
+      expect(keyOf(second.create, 0, 1)).toMatch(/^payment-intent-cart-1-1-[0-9a-f]{32}$/);
+      expect(keyOf(second.create, 0, 1)).not.toBe(firstKey);
+    });
+
+    test('a changed amount gives another key', async () => {
+      const first = arrangeCreate();
+      await stripePaymentService.createPaymentIntent();
+      const firstKey = keyOf(first.create, 0, 1);
+      jest.restoreAllMocks();
+
+      const second = arrangeCreate({ amount: { ...mockGetPaymentAmount, centAmount: 150001 } });
+      await stripePaymentService.createPaymentIntent();
+
+      expect(keyOf(second.create, 0, 1)).not.toBe(firstKey);
+    });
+
+    test('a replayed PaymentIntent the cart already has reuses its payment and repeats the metadata write', async () => {
+      const existing = paymentWith([transaction('Authorization', 'Initial')], {
+        id: 'ct-payment-existing',
+        interfaceId: 'pi_replayed',
+      });
+      const { cart, handleCreation, updateMetadata } = arrangeCreate({
+        cartPayments: [existing],
+        paymentIntentId: 'pi_replayed',
+      });
+
+      const result = await stripePaymentService.createPaymentIntent();
+
+      expect(handleCreation).not.toHaveBeenCalled();
+      expect(updateMetadata).toHaveBeenCalledWith({
+        cart,
+        ctPaymentId: 'ct-payment-existing',
+        paymentIntentId: 'pi_replayed',
+        target: {},
+      });
+      expect(result.paymentReference).toBe('ct-payment-existing');
+    });
+
+    const UNREADABLE_WARNING =
+      'A payment of the cart could not be read; this PaymentIntent is created with a random idempotency key, so deduplication is off for it.';
+    const RANDOM_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    test('a cart payment that cannot be read turns deduplication off: a random key, with a warning', async () => {
+      const { cart, create, handleCreation } = arrangeCreate();
+      cart.paymentInfo = { payments: [{ id: 'unreadable', typeId: 'payment' }] };
+
+      const result = await stripePaymentService.createPaymentIntent();
+
+      expect(keyOf(create, 0, 1)).toMatch(RANDOM_KEY);
+      expect(Logger.log.warn).toHaveBeenCalledWith(
+        UNREADABLE_WARNING,
+        expect.objectContaining({ ctCartId: 'cart-1', ctPaymentId: 'unreadable' }),
+      );
+      expect(handleCreation).toHaveBeenCalled();
+      expect(result.paymentReference).toBe('ct-payment-new');
+    });
+
+    test('a live attempt whose payment cannot be read gets a random key, so its PaymentIntent is not replayed', async () => {
+      // First mount: the cart has no payment yet, and the derived key creates pi_live.
+      const first = arrangeCreate({ paymentIntentId: 'pi_live' });
+      await stripePaymentService.createPaymentIntent();
+      const derivedKey = keyOf(first.create, 0, 1);
+      jest.restoreAllMocks();
+
+      // Remount: the cart now carries pi_live's payment, still live, and reading it fails. Left out of the
+      // count, it would give the same derived key and Stripe would replay pi_live.
+      const live = paymentWith([transaction('Authorization', 'Initial')], {
+        id: 'ct-payment-live',
+        interfaceId: 'pi_live',
+      });
+      const second = arrangeCreate({ cartPayments: [live] });
+      jest
+        .spyOn(DefaultPaymentService.prototype, 'getPayment')
+        .mockRejectedValue(new Error('commercetools unavailable'));
+      await stripePaymentService.createPaymentIntent();
+      await stripePaymentService.createPaymentIntent();
+
+      const key = keyOf(second.create, 0, 1);
+      expect(key).toMatch(RANDOM_KEY);
+      expect(key).not.toBe(derivedKey);
+      expect(keyOf(second.create, 1, 1)).not.toBe(key);
+      expect(second.updateMetadata).not.toHaveBeenCalled();
+      expect(second.handleCreation).toHaveBeenCalledTimes(2);
+      expect(Logger.log.warn).toHaveBeenCalledWith(
+        UNREADABLE_WARNING,
+        expect.objectContaining({ ctCartId: 'cart-1', ctPaymentId: 'ct-payment-live' }),
+      );
+    });
+  });
+
+  describe('metadata (order id)', () => {
+    test('the PaymentIntent and subscription order-id writes key on the object and the value written', async () => {
+      jest.spyOn(OrderClient, 'createOrderFromCart').mockResolvedValue(orderMock);
+      const updatePaymentIntent = jest.spyOn(Stripe.prototype.paymentIntents, 'update');
+      const updateSubscription = jest.spyOn(Stripe.prototype.subscriptions, 'update');
+
+      await stripePaymentService.createOrder({
+        cart: mockGetCartResult(),
+        paymentIntentId: 'pi_1',
+        subscriptionId: 'sub_1',
+      });
+      await stripePaymentService.createOrder({
+        cart: mockGetCartResult(),
+        paymentIntentId: 'pi_1',
+        subscriptionId: 'sub_1',
+      });
+
+      expect(keyOf(updatePaymentIntent)).toMatch(/^payment-intent-metadata-pi_1-[0-9a-f]{32}$/);
+      expect(keyOf(updateSubscription)).toMatch(/^subscription-metadata-sub_1-[0-9a-f]{32}$/);
+      expect(keyOf(updatePaymentIntent, 1)).toBe(keyOf(updatePaymentIntent, 0));
+      expect(keyOf(updateSubscription, 1)).toBe(keyOf(updateSubscription, 0));
+    });
+  });
+});
+
+/**
+ * SB3-208 (ADR-029): a new purchase runs on its store's account, every later operation on the account recorded
+ * on the payment, and a webhook writes only to a payment of the account it was verified for.
+ */
+describe('stripe-payment.service — multi-account mode (SB3-208)', () => {
+  const opts: StripePaymentServiceOptions = {
+    ctCartService: paymentSDK.ctCartService,
+    ctPaymentService: paymentSDK.ctPaymentService,
+    ctOrderService: paymentSDK.ctOrderService,
+  };
+  const service: StripePaymentService = new StripePaymentService(opts);
+
+  type CtPayment = typeof mockGetPaymentResult;
+  const USD_1000 = { type: 'centPrecision', currencyCode: 'USD', centAmount: 1000, fractionDigits: 2 } as const;
+  const amount = { centAmount: 1000, currencyCode: 'USD' };
+
+  let setClient: FakeStripeClient;
+  let loadConfiguration: jest.SpiedFunction<typeof ConfigurationStore.loadConfiguration>;
+
+  const configure = (overrides: Record<string, unknown> = {}) =>
+    jest.spyOn(Config, 'getConfig').mockReturnValue({
+      projectKey: 'test-project',
+      stripeCaptureMethod: 'automatic',
+      stripePaymentFlow: 'deferred',
+      multiAccountEnabled: true,
+      clientId: CONNECTOR_CLIENT_ID,
+      stripeEnableMultiOperations: false,
+      ...overrides,
+    } as unknown as ReturnType<typeof Config.getConfig>);
+
+  const withMultiOperations = (multiOperations: boolean) =>
+    loadConfiguration.mockResolvedValue(
+      snapshotOf({ sets: [{ ...EU_SET, capabilities: { multiOperations } }, MX_SET] }),
+    );
+
+  /** A Payment of PaymentIntent pi_1, authorized, recording this account (undefined: none). */
+  const ctPayment = (account?: unknown, overrides: Partial<CtPayment> = {}): CtPayment =>
+    recordedOn(
+      {
+        ...mockGetPaymentResult,
+        id: 'payment-1',
+        interfaceId: 'pi_1',
+        amountPlanned: USD_1000,
+        transactions: [],
+        ...overrides,
+      },
+      account,
+    );
+
+  const linesTagged = (tag: string) =>
+    (Logger.log.error as jest.Mock).mock.calls.filter(([message]) => String(message).includes(tag));
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+    // SB3-250: a purchase checks the stored Stripe customer in Stripe before using it; this is that customer.
+    Stripe.prototype.customers = {
+      retrieve: jest
+        .fn()
+        .mockResolvedValue({ id: mockStripeCustomerId, metadata: { ct_customer_id: mockCtCustomerId } }),
+    } as unknown as Stripe.CustomersResource;
+    jest.spyOn(Context, 'getCartIdFromContext').mockReturnValue('session-cart-id');
+    Stripe.prototype.paymentIntents = {
+      create: jest.fn(),
+      update: jest.fn(),
+      cancel: jest.fn(),
+      capture: jest.fn(),
+      retrieve: jest.fn(),
+    } as unknown as Stripe.PaymentIntentsResource;
+    Stripe.prototype.refunds = { create: jest.fn(), list: jest.fn() } as unknown as Stripe.RefundsResource;
+    Stripe.prototype.subscriptions = { update: jest.fn() } as unknown as Stripe.SubscriptionsResource;
+    Stripe.prototype.charges = { retrieve: jest.fn() } as unknown as Stripe.ChargesResource;
+    Stripe.prototype.balanceTransactions = { list: jest.fn() } as unknown as Stripe.BalanceTransactionsResource;
+    configure();
+    loadConfiguration = jest.spyOn(ConfigurationStore, 'loadConfiguration').mockResolvedValue(snapshotOf());
+    setClient = fakeStripeClient();
+    jest.spyOn(StripeClient, 'stripeClientForSet').mockReturnValue(setClient as unknown as Stripe);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('PaymentIntent creation', () => {
+    const arrange = ({ cart = mockGetCartWithStoreKey('store-de'), handled = true } = {}) => {
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue(mockCtCustomerData);
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(mockGetPaymentAmount);
+      jest
+        .spyOn(DefaultPaymentService.prototype, 'getPayment')
+        .mockResolvedValue({ ...mockGetPaymentResult, id: 'paymentId' });
+      const findOrCreate = jest
+        .spyOn(StripeCustomerService.prototype, 'retrieveOrCreateStripeCustomerId')
+        .mockResolvedValue('cus_1Connected');
+      const handle = jest.spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation');
+      if (handled) handle.mockResolvedValue('payment-new');
+      setClient.paymentIntents.create.mockResolvedValue({ ...mockStripeCreatePaymentResult, id: 'pi_new' } as never);
+      return { cart, findOrCreate, handle };
+    };
+    const createdParams = (call = 0) =>
+      setClient.paymentIntents.create.mock.calls[call][0] as Stripe.PaymentIntentCreateParams;
+
+    test("on the store's connected account: its customer, its client and header, its key, its Payment", async () => {
+      const { cart, findOrCreate, handle } = arrange();
+
+      await service.createPaymentIntent();
+
+      expect(findOrCreate).toHaveBeenCalledWith(cart, mockCtCustomerData, undefined, CONNECTED_TARGET);
+      expect(createdParams()).toEqual(
+        expect.objectContaining({
+          customer: 'cus_1Connected',
+          metadata: expect.objectContaining({ ct_store_key: 'store-de', cart_id: cart.id }),
+        }),
+      );
+      expect(setClient.paymentIntents.create).toHaveBeenCalledWith(expect.anything(), {
+        idempotencyKey: expect.stringMatching(new RegExp(`^payment-intent-${cart.id}-0-[0-9a-f]{32}-acct_1Connected$`)),
+        stripeAccount: 'acct_1Connected',
+      });
+      expect(handle).toHaveBeenCalledWith(
+        expect.objectContaining({ interactionId: 'pi_new', target: CONNECTED_TARGET }),
+      );
+      expect(Stripe.prototype.paymentIntents.create).not.toHaveBeenCalled();
+      expect(Logger.log.info).toHaveBeenCalledWith(
+        'Stripe PaymentIntent created.',
+        expect.objectContaining({ storeKey: 'store-de', account: 'acct_1Connected' }),
+      );
+    });
+
+    test('a refused store: no customer, no PaymentIntent on any account, no Payment', async () => {
+      const { findOrCreate, handle } = arrange({ cart: mockGetCartWithStoreKey('store-x') });
+
+      await expect(service.createPaymentIntent()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+      expect(findOrCreate).not.toHaveBeenCalled();
+      expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+      expect(Stripe.prototype.paymentIntents.create).not.toHaveBeenCalled();
+      expect(handle).not.toHaveBeenCalled();
+    });
+
+    // The saved customer id is replaced only when Stripe says it no longer exists (shared with subscriptions).
+    test('a saved customer that cannot be checked fails the purchase: nothing replaced, no PaymentIntent, no Payment', async () => {
+      const { findOrCreate, handle } = arrange();
+      findOrCreate.mockRestore();
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue({
+        ...mockCtCustomerData,
+        custom: {
+          type: { typeId: 'type', id: 'mock-type-id' },
+          fields: { stripeConnector_stripeCustomerIdsByAccount: JSON.stringify({ acct_1Connected: 'cus_1Saved' }) },
+        },
+      });
+      const save = jest.spyOn(StripeCustomerService.prototype, 'saveStripeCustomerId');
+      setClient.customers.retrieve.mockRejectedValue(
+        Object.assign(new Error('Stripe unavailable'), { type: 'StripeAPIError', statusCode: 500 }),
+      );
+
+      await expect(service.createPaymentIntent()).rejects.toBeDefined();
+
+      expect(setClient.customers.retrieve).toHaveBeenCalledWith('cus_1Saved', { stripeAccount: 'acct_1Connected' });
+      expect(setClient.customers.search).not.toHaveBeenCalled();
+      expect(setClient.customers.create).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+      expect(handle).not.toHaveBeenCalled();
+    });
+
+    describe('a Stripe Tax calculation, which lives in the default account', () => {
+      const withTax = (storeKey: string, references: string[]): Cart => {
+        const cart = mockGetCartWithStoreKey(storeKey);
+        return {
+          ...cart,
+          custom: {
+            type: { typeId: 'type', id: 'type-id' },
+            fields: { ...cart.custom?.fields, connectorStripeTax_calculationReferences: references },
+          },
+        } as Cart;
+      };
+
+      test('from a store on another account: refused before any Stripe call, with one line naming no reference', async () => {
+        const { findOrCreate, handle } = arrange({ cart: withTax('store-de', ['taxcalc_1']) });
+
+        await expect(service.createPaymentIntent()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+        expect(findOrCreate).not.toHaveBeenCalled();
+        expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+        expect(Stripe.prototype.paymentIntents.create).not.toHaveBeenCalled();
+        expect(handle).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_TAX_CALCULATION_ACCOUNT_NOT_SUPPORTED]')).toEqual([
+          [expect.any(String), { storeKey: 'store-de', set: 'eu' }],
+        ]);
+        expect(JSON.stringify((Logger.log.error as jest.Mock).mock.calls)).not.toContain('taxcalc_1');
+      });
+
+      test('from a store on another account with more than one calculation: none is sent, so nothing is refused', async () => {
+        arrange({ cart: withTax('store-de', ['taxcalc_1', 'taxcalc_2']) });
+
+        await service.createPaymentIntent();
+
+        expect(createdParams()).not.toHaveProperty('hooks');
+        expect(linesTagged('[STRIPE_TAX_CALCULATION_ACCOUNT_NOT_SUPPORTED]')).toEqual([]);
+      });
+
+      test('from a store on the default account: sent as today', async () => {
+        loadConfiguration.mockResolvedValue(snapshotOf({ defaultAccountForUnmappedStores: true }));
+        arrange({ cart: withTax('store-unmapped', ['taxcalc_1']) });
+        const create = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'create')
+          .mockResolvedValue(mockStripeCreatePaymentResult);
+
+        await service.createPaymentIntent();
+
+        const [params] = create.mock.calls[0] as [Stripe.PaymentIntentCreateParams];
+        expect(params).toHaveProperty('hooks.inputs.tax.calculation', 'taxcalc_1');
+        expect(linesTagged('[STRIPE_TAX_CALCULATION_ACCOUNT_NOT_SUPPORTED]')).toEqual([]);
+      });
+
+      test('with the switch off: sent as today', async () => {
+        configure({ multiAccountEnabled: false });
+        arrange({ cart: withTax('store-de', ['taxcalc_1']) });
+        const create = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'create')
+          .mockResolvedValue(mockStripeCreatePaymentResult);
+
+        await service.createPaymentIntent();
+
+        const [params] = create.mock.calls[0] as [Stripe.PaymentIntentCreateParams];
+        expect(params).toHaveProperty('hooks.inputs.tax.calculation', 'taxcalc_1');
+        expect(loadConfiguration).not.toHaveBeenCalled();
+      });
+    });
+
+    test("with the switch off: the default client, the stored customer id, today's key, no store key", async () => {
+      configure({ multiAccountEnabled: false });
+      const { findOrCreate } = arrange();
+      const create = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'create')
+        .mockResolvedValue(mockStripeCreatePaymentResult);
+
+      await service.createPaymentIntent();
+
+      expect(findOrCreate).not.toHaveBeenCalled();
+      expect(loadConfiguration).not.toHaveBeenCalled();
+      const [params, options] = create.mock.calls[0] as [Stripe.PaymentIntentCreateParams, Stripe.RequestOptions];
+      expect(params.customer).toBe(mockStripeCustomerId);
+      expect(params.metadata).not.toHaveProperty('ct_store_key');
+      expect(options).toEqual({ idempotencyKey: expect.not.stringMatching(/acct_/) });
+      expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ["the set's capability on, the environment flag off", true, false, { request_multicapture: 'if_available' }],
+      ["the set's capability off, the environment flag on", false, true, {}],
+    ])('request_multicapture follows %s', async (_, capability, envFlag, card) => {
+      configure({ stripeEnableMultiOperations: envFlag });
+      withMultiOperations(capability);
+      arrange();
+
+      await service.createPaymentIntent();
+
+      expect(createdParams().payment_method_options?.card).toEqual(card);
+    });
+
+    test('a customer found or created at PaymentIntent time does not by itself save the card', async () => {
+      arrange();
+
+      await service.createPaymentIntent();
+
+      expect(createdParams()).toHaveProperty('customer', 'cus_1Connected');
+      expect(createdParams().setup_future_usage).toBeUndefined();
+    });
+
+    test("with an off_session rule for the store, the card is saved with exactly the rule's value", async () => {
+      loadConfiguration.mockResolvedValue(
+        snapshotOf({ rules: { stores: { 'store-de': { setupFutureUsage: 'off_session' } }, countries: {} } }),
+      );
+      arrange();
+
+      await service.createPaymentIntent();
+
+      expect(createdParams().setup_future_usage).toBe('off_session');
+    });
+
+    // SB3-208 (ADR-029): with the switch on, the rules come from the rules document only.
+    describe('per-store rules from the rules document', () => {
+      const deInStoreDe = (): Cart =>
+        ({ ...mockGetCartWithCountry('DE'), store: { typeId: 'store', key: 'store-de' } }) as Cart;
+      const withRules = (rules: Partial<ConfigurationStore.ConfigurationSnapshot['rules']>) =>
+        loadConfiguration.mockResolvedValue(snapshotOf({ rules: { stores: {}, countries: {}, ...rules } }));
+      const arrangeConfigElement = (cart: Cart) => {
+        jest.spyOn(CartClient, 'getCartExpanded').mockResolvedValue(cart);
+        jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(mockGetPaymentAmount);
+        jest.spyOn(StripeSubscriptionService.prototype, 'getPaymentMode').mockReturnValue('payment');
+      };
+      const configElementConfig = {
+        stripeSavedPaymentMethodConfig: {},
+        stripeLayout: '{"type":"tabs","defaultCollapsed":false}',
+        stripeCollectBillingAddress: 'auto',
+      };
+      /** Rules in force nowhere: the snapshot a container with no valid rules document has ever produced. */
+      const noValidRules = () =>
+        loadConfiguration.mockResolvedValue({
+          ...snapshotOf({ rulesInForce: false }),
+          refuseAll: 'no valid rules document',
+        });
+
+      test("a store rule's captureMethod reaches the PaymentIntent", async () => {
+        withRules({ stores: { 'store-de': { captureMethod: 'manual' } } });
+        arrange();
+
+        await service.createPaymentIntent();
+
+        expect(createdParams().capture_method).toBe('manual');
+      });
+
+      test("the /config-element response takes a store rule's flowType", async () => {
+        configure(configElementConfig);
+        withRules({ stores: { 'store-de': { flowType: 'pi_first' } } });
+        arrangeConfigElement(mockGetCartWithStoreKey('store-de'));
+
+        const result = await service.initializeCartPayment('paymentElement');
+
+        expect(result.flowType).toBe('pi_first');
+      });
+
+      test("the /config-element response takes a store rule's captureMethod, the PaymentIntent's", async () => {
+        // FU-SB3-208-5: with the flat value here and the rule's on the PaymentIntent, Stripe.js refused
+        // to confirm a payment of a store whose rule sets manual capture.
+        configure({ ...configElementConfig, stripeCaptureMethod: 'automatic' });
+        withRules({ stores: { 'store-de': { captureMethod: 'manual' } } });
+        arrangeConfigElement(mockGetCartWithStoreKey('store-de'));
+
+        const result = await service.initializeCartPayment('paymentElement');
+
+        expect(result.captureMethod).toBe('manual');
+      });
+
+      test('a field the matched store rule leaves out takes the environment default, never the country rule', async () => {
+        configure({ ...configElementConfig, stripePaymentFlow: 'deferred' });
+        withRules({ stores: { 'store-de': { captureMethod: 'manual' } }, countries: { DE: { flowType: 'pi_first' } } });
+        arrange({ cart: deInStoreDe() });
+        arrangeConfigElement(deInStoreDe());
+
+        await service.createPaymentIntent();
+        const result = await service.initializeCartPayment('paymentElement');
+
+        expect(createdParams().capture_method).toBe('manual');
+        expect(result.flowType).toBe('deferred');
+      });
+
+      test('rules not in force on a new cart: /config-element is refused before any Stripe call', async () => {
+        configure(configElementConfig);
+        noValidRules();
+        arrangeConfigElement(mockGetCartWithStoreKey('store-de'));
+
+        await expect(service.initializeCartPayment('paymentElement')).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+        expect(linesTagged('[STRIPE_RULES_UNAVAILABLE]')).toHaveLength(1);
+        expect(DefaultCartService.prototype.getPaymentAmount).not.toHaveBeenCalled();
+        expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+        expect(Stripe.prototype.paymentIntents.create).not.toHaveBeenCalled();
+      });
+
+      // A cart that already has a Payment is not refused by refuseAll (it stays on its recorded account), so it is
+      // the rules check that refuses it, never the environment defaults that pay it.
+      test('rules not in force on a cart with a Payment: the account resolves, the PaymentIntent is refused', async () => {
+        noValidRules();
+        const cart = withPayments(mockGetCartWithStoreKey('store-de'), ['payment-1']);
+        const { findOrCreate, handle } = arrange({ cart });
+        jest
+          .spyOn(DefaultPaymentService.prototype, 'getPayment')
+          .mockResolvedValue(ownPayment('payment-1', 'acct_1Connected'));
+        const resolveCartTarget = jest.spyOn(StripeCustomerService.prototype, 'resolveCartTarget');
+
+        await expect(service.createPaymentIntent()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+
+        await expect(resolveCartTarget.mock.results[0].value).resolves.toEqual(CONNECTED_TARGET);
+        expect(linesTagged('[STRIPE_RULES_UNAVAILABLE]')).toEqual([
+          [expect.any(String), { ctCartId: CART_ID, storeKey: 'store-de' }],
+        ]);
+        expect(findOrCreate).not.toHaveBeenCalled();
+        expect(setClient.paymentIntents.create).not.toHaveBeenCalled();
+        expect(Stripe.prototype.paymentIntents.create).not.toHaveBeenCalled();
+        expect(handle).not.toHaveBeenCalled();
+      });
+    });
+
+    test("a replayed PaymentIntent keeps the cart's Payment and rewrites its metadata on the same account", async () => {
+      const { handle } = arrange();
+      jest
+        .spyOn(DefaultPaymentService.prototype, 'getPayment')
+        .mockResolvedValue({ ...mockGetPaymentResult, id: 'paymentId', interfaceId: 'pi_replayed' });
+      setClient.paymentIntents.create.mockResolvedValue({
+        ...mockStripeCreatePaymentResult,
+        id: 'pi_replayed',
+      } as never);
+      const updateMetadata = jest
+        .spyOn(CtPaymentCreationService.prototype, 'updatePaymentMetadata')
+        .mockResolvedValue();
+
+      const result = await service.createPaymentIntent();
+
+      expect(result.paymentReference).toBe('paymentId');
+      expect(handle).not.toHaveBeenCalled();
+      expect(updateMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({ ctPaymentId: 'paymentId', paymentIntentId: 'pi_replayed', target: CONNECTED_TARGET }),
+      );
+    });
+
+    // A cart that already has a Payment stays on the account of its first attempt (ADR-029, Reassigning a store), so a
+    // retry after its store was reassigned replays the same PaymentIntent instead of opening a second one there.
+    test('a one-time retry after the store was reassigned: same account, same key, same PaymentIntent, same Payment', async () => {
+      const firstCart = withPayments(mockGetCartWithStoreKey('store-de'));
+      const { handle } = arrange({ cart: firstCart });
+      handle.mockResolvedValue('payment-1');
+      setClient.paymentIntents.create.mockResolvedValue({ ...mockStripeCreatePaymentResult, id: 'pi_first' } as never);
+
+      await service.createPaymentIntent();
+
+      // store-de now routes to acct_1Other; the cart carries the Payment of its first attempt, on acct_1Connected.
+      loadConfiguration.mockResolvedValue(snapshotOf({ stores: REASSIGNED_STORES }));
+      const retriedCart = withPayments(firstCart, ['payment-1']);
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(retriedCart);
+      jest
+        .spyOn(DefaultPaymentService.prototype, 'getPayment')
+        .mockResolvedValue({ ...ownPayment('payment-1', 'acct_1Connected'), interfaceId: 'pi_first' });
+      const updateMetadata = jest
+        .spyOn(CtPaymentCreationService.prototype, 'updatePaymentMetadata')
+        .mockResolvedValue();
+      const findOrCreate = jest
+        .spyOn(StripeCustomerService.prototype, 'retrieveOrCreateStripeCustomerId')
+        .mockResolvedValue('cus_1Connected');
+
+      const result = await service.createPaymentIntent();
+
+      const [firstParams, firstOptions] = setClient.paymentIntents.create.mock.calls[0];
+      const [retryParams, retryOptions] = setClient.paymentIntents.create.mock.calls[1];
+      expect(retryOptions).toEqual(firstOptions);
+      expect(retryOptions).toEqual({
+        idempotencyKey: expect.stringMatching(/-acct_1Connected$/),
+        stripeAccount: 'acct_1Connected',
+      });
+      expect(retryParams).toEqual(firstParams);
+      expect(findOrCreate).toHaveBeenCalledWith(retriedCart, mockCtCustomerData, undefined, CONNECTED_TARGET);
+      expect(result.paymentReference).toBe('payment-1');
+      expect(handle).toHaveBeenCalledTimes(1);
+      expect(updateMetadata).toHaveBeenCalledWith(
+        expect.objectContaining({ ctPaymentId: 'payment-1', paymentIntentId: 'pi_first', target: CONNECTED_TARGET }),
+      );
+      expect(JSON.stringify(setClient.paymentIntents.create.mock.calls)).not.toContain('acct_1Other');
+    });
+
+    test('two Payments sharing one PaymentIntent, from two concurrent creations, record the same account', async () => {
+      arrange({ handled: false });
+      const createPayment = jest
+        .spyOn(DefaultPaymentService.prototype, 'createPayment')
+        .mockResolvedValueOnce({ ...mockGetPaymentResult, id: 'payment-a' })
+        .mockResolvedValueOnce({ ...mockGetPaymentResult, id: 'payment-b' });
+      jest.spyOn(DefaultCartService.prototype, 'addPayment').mockResolvedValue(mockGetCartResult());
+      setClient.paymentIntents.update.mockResolvedValue({} as never);
+
+      await Promise.all([service.createPaymentIntent(), service.createPaymentIntent()]);
+
+      const recorded = createPayment.mock.calls.map(
+        ([draft]) =>
+          (draft as { transactions: { custom?: { fields: Record<string, string> } }[] }).transactions[0].custom?.fields
+            .stripeConnector_stripeAccountId,
+      );
+      expect(recorded).toEqual(['acct_1Connected', 'acct_1Connected']);
+      expect(createdParams(0)).toEqual(createdParams(1));
+    });
+  });
+
+  // SB3-208: Stripe.js must act on the account the cart pays into
+  // (ADR-029, "Per-store rules and the browser's key").
+  describe('the browser key (GET /operations/config)', () => {
+    const ENV = { mockEnvironment: 'TEST', stripePublishableKey: 'pk_test_env' };
+    const arrangeConfig = (
+      cart: Cart,
+      { stores = undefined as typeof REASSIGNED_STORES | undefined, defaultAccountForUnmappedStores = false } = {},
+    ) => {
+      configure(ENV);
+      loadConfiguration.mockResolvedValue(
+        snapshotOf({
+          sets: [
+            { ...EU_SET, publishableKey: 'pk_test_eu' },
+            { ...MX_SET, publishableKey: 'pk_test_mx' },
+          ],
+          ...(stores ? { stores } : {}),
+          defaultAccountForUnmappedStores,
+        }),
+      );
+      return jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
+    };
+
+    test('with the switch off: no cart read, and exactly the environment and the environment key', async () => {
+      const getCart = arrangeConfig(withPayments(mockGetCartWithStoreKey('store-de')));
+      configure({ ...ENV, multiAccountEnabled: false });
+
+      const result = await service.config();
+
+      expect(result).toStrictEqual({ environment: 'TEST', publishableKey: 'pk_test_env' });
+      expect(getCart).not.toHaveBeenCalled();
+      expect(loadConfiguration).not.toHaveBeenCalled();
+    });
+
+    test("a connected account of a platform set: the platform set's key and the connected account", async () => {
+      const getCart = arrangeConfig(withPayments(mockGetCartWithStoreKey('store-de')));
+
+      const result = await service.config();
+
+      expect(result).toStrictEqual({
+        environment: 'TEST',
+        publishableKey: 'pk_test_eu',
+        stripeAccount: 'acct_1Connected',
+      });
+      expect(getCart).toHaveBeenCalledWith({ id: 'session-cart-id' });
+    });
+
+    test('a standalone set: its own key, and no stripeAccount', async () => {
+      arrangeConfig(withPayments(mockGetCartWithStoreKey('store-mx')));
+
+      const result = await service.config();
+
+      expect(result).toStrictEqual({ environment: 'TEST', publishableKey: 'pk_test_mx' });
+      expect(result).not.toHaveProperty('stripeAccount');
+    });
+
+    test('an unmapped store on the default account: the environment key, and no stripeAccount', async () => {
+      arrangeConfig(withPayments(mockGetCartWithStoreKey('store-unmapped')), { defaultAccountForUnmappedStores: true });
+
+      const result = await service.config();
+
+      expect(result).toStrictEqual({ environment: 'TEST', publishableKey: 'pk_test_env' });
+      expect(result).not.toHaveProperty('stripeAccount');
+    });
+
+    test("a cart with a Payment after its store was reassigned: the account of the cart's Payment, not the store's", async () => {
+      arrangeConfig(withPayments(mockGetCartWithStoreKey('store-de'), ['payment-1']), { stores: REASSIGNED_STORES });
+      jest
+        .spyOn(DefaultPaymentService.prototype, 'getPayment')
+        .mockResolvedValue(ownPayment('payment-1', 'acct_1Connected'));
+
+      const result = await service.config();
+
+      expect(result).toStrictEqual({
+        environment: 'TEST',
+        publishableKey: 'pk_test_eu',
+        stripeAccount: 'acct_1Connected',
+      });
+    });
+
+    describe('a store moved to another credential set', () => {
+      // store-de moved from the eu platform set (acct_1Connected, pk_test_eu) to the mx standalone set
+      // (acct_1Merchant, pk_test_mx). The key and the account must both follow the cart's account: a key of one set
+      // with an account of another would point Stripe.js at an account that key cannot act on.
+      const MOVED_TO_MX: typeof STORES = {
+        ...STORES,
+        'store-de': { status: 'routed', setRef: 'mx', account: 'acct_1Merchant' },
+      };
+
+      test("a cart with a Payment on the old set's account: the old set's key and that account", async () => {
+        arrangeConfig(withPayments(mockGetCartWithStoreKey('store-de'), ['payment-1']), { stores: MOVED_TO_MX });
+        jest
+          .spyOn(DefaultPaymentService.prototype, 'getPayment')
+          .mockResolvedValue(ownPayment('payment-1', 'acct_1Connected'));
+
+        const result = await service.config();
+
+        expect(result).toStrictEqual({
+          environment: 'TEST',
+          publishableKey: 'pk_test_eu',
+          stripeAccount: 'acct_1Connected',
+        });
+      });
+
+      test("a new cart of the same store: the new set's key, and no stripeAccount", async () => {
+        arrangeConfig(withPayments(mockGetCartWithStoreKey('store-de')), { stores: MOVED_TO_MX });
+
+        const result = await service.config();
+
+        expect(result).toStrictEqual({ environment: 'TEST', publishableKey: 'pk_test_mx' });
+        expect(result).not.toHaveProperty('stripeAccount');
+      });
+    });
+
+    test('a refused store: the call fails, and no key is returned', async () => {
+      arrangeConfig(withPayments(mockGetCartWithStoreKey('store-x')));
+
+      await expect(service.config()).rejects.toBeInstanceOf(ErrorInvalidOperation);
+    });
+  });
+
+  describe('confirmation', () => {
+    /** The session's cart is CART_ID. A Payment the connector created for cart, recording this account (undefined: none). */
+    const confirmed = (account?: unknown, cartId: string | null = CART_ID): CtPayment =>
+      ({ ...ownPayment('payment-1', account, cartId), interfaceId: 'pi_1', amountPlanned: USD_1000 }) as CtPayment;
+    const arrangeConfirm = (payment: CtPayment) => {
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue({
+        ...mockGetCartWithStoreKey('store-de'),
+        id: CART_ID,
+        totalPrice: USD_1000,
+        taxedPrice: undefined,
+      } as Cart);
+      jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue(payment);
+      jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+      return jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue(mockGetPaymentResult);
+    };
+    const succeeded = { ...mockStripeRetrievePaymentResult, status: 'succeeded', amount: 1000, currency: 'usd' };
+    /** A legacy Payment: this connector's, with nothing recorded on its initial transaction. */
+    const legacy = (): CtPayment => confirmed(undefined, null);
+
+    test('a store reassigned mid-checkout does not strand the payment: the retrieve uses the recorded account', async () => {
+      // The Payment was created while store-de routed to acct_1Connected; it now routes to acct_1Other.
+      loadConfiguration.mockResolvedValue(
+        snapshotOf({ stores: { 'store-de': { status: 'routed', setRef: 'eu', account: 'acct_1Other' } } }),
+      );
+      const update = arrangeConfirm(confirmed('acct_1Connected'));
+      setClient.paymentIntents.retrieve.mockResolvedValue(succeeded as never);
+
+      const result = await service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1');
+
+      expect(result).toBe(PaymentModificationStatus.APPROVED);
+      expect(setClient.paymentIntents.retrieve.mock.calls).toEqual([['pi_1', { stripeAccount: 'acct_1Connected' }]]);
+      expect(update).toHaveBeenCalled();
+    });
+
+    // Only a purchase reads rules, so confirming an existing Payment is never refused by them.
+    test('with no valid rules document, the confirmation of a Payment on its recorded account still succeeds', async () => {
+      loadConfiguration.mockResolvedValue({
+        ...snapshotOf({ rulesInForce: false }),
+        refuseAll: 'no valid rules document',
+      });
+      const update = arrangeConfirm(confirmed('acct_1Connected'));
+      setClient.paymentIntents.retrieve.mockResolvedValue(succeeded as never);
+
+      const result = await service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1');
+
+      expect(result).toBe(PaymentModificationStatus.APPROVED);
+      expect(setClient.paymentIntents.retrieve.mock.calls).toEqual([['pi_1', { stripeAccount: 'acct_1Connected' }]]);
+      expect(update).toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_RULES_UNAVAILABLE]')).toEqual([]);
+    });
+
+    test('a recorded account no longer configured rejects the confirmation before any Stripe call', async () => {
+      const update = arrangeConfirm(confirmed('acct_1Gone'));
+
+      await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+        'the payment account is not configured',
+      );
+
+      expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+      expect(Stripe.prototype.paymentIntents.retrieve).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+      expect(Logger.log.error).toHaveBeenCalledWith(
+        expect.stringContaining('cannot be used'),
+        expect.objectContaining({ reason: 'account-not-configured', account: 'acct_1Gone' }),
+      );
+    });
+
+    // With the switch on, a Payment of this cart is tied by what it records, so its PaymentIntent's cart_id is not read.
+    // With it off, nothing is recorded and the PaymentIntent's cart_id is the tie, so it names the session's cart here.
+    test.each([
+      ['the switch on and no account recorded', true, () => confirmed(undefined), 'cart-a'],
+      ['the switch off, whatever is recorded', false, () => confirmed('acct_1Connected'), CART_ID],
+      ['the switch off, whatever cart is recorded', false, () => confirmed('acct_1Connected', 'cart-a'), CART_ID],
+      ['the switch off, a legacy Payment', false, () => legacy(), CART_ID],
+    ])('with %s, the default client with the old arguments', async (_, enabled, payment, piCartId) => {
+      configure({ multiAccountEnabled: enabled });
+      arrangeConfirm(payment());
+      const retrieve = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+        .mockResolvedValue({ ...succeeded, metadata: { cart_id: piCartId } } as never);
+
+      await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).resolves.toBe(
+        PaymentModificationStatus.APPROVED,
+      );
+
+      expect(retrieve.mock.calls).toEqual([['pi_1']]);
+      expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+      expect(Logger.log.error).not.toHaveBeenCalled();
+    });
+
+    // KI-076 / SB3-283. With the switch off, nothing ties a Payment to a cart in commercetools, so the PaymentIntent's
+    // cart_id metadata, written at its creation and writable only with the secret key, is the tie: the rule a legacy
+    // Payment follows with the switch on (ADR-008 Addendum). Reproduced live before this check: a session of cart C,
+    // whose total equalled payment B's PaymentIntent, confirmed payment B and got 200 approved.
+    describe('with the switch off, the PaymentIntent must name the session cart', () => {
+      test.each([
+        ['a Payment of another cart, whose PaymentIntent names that cart', () => confirmed(undefined, 'cart-b')],
+        ['a legacy Payment, whose PaymentIntent names another cart', () => legacy()],
+      ])('%s: refused after the one retrieve, nothing written or frozen, one line', async (_, payment) => {
+        configure({ multiAccountEnabled: false });
+        const update = arrangeConfirm(payment());
+        const retrieve = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockResolvedValue({ ...succeeded, metadata: { cart_id: 'cart-b' } } as never);
+        const piUpdate = jest.spyOn(Stripe.prototype.paymentIntents, 'update');
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+          'the payment does not belong to this cart',
+        );
+
+        expect(retrieve.mock.calls).toEqual([['pi_1']]);
+        expect(piUpdate).not.toHaveBeenCalled();
+        expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(CartClient.freezeCart).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([
+          [expect.any(String), { ctCartId: CART_ID, paymentReference: 'payment-1', paymentIntentId: 'pi_1' }],
+        ]);
+      });
+
+      test('a PaymentIntent carrying no cart_id: refused, nothing written', async () => {
+        configure({ multiAccountEnabled: false });
+        const update = arrangeConfirm(confirmed(undefined));
+        const retrieve = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockResolvedValue({ ...succeeded, metadata: {} } as never);
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+          'the payment does not belong to this cart',
+        );
+
+        expect(retrieve.mock.calls).toEqual([['pi_1']]);
+        expect(update).not.toHaveBeenCalled();
+        expect(CartClient.freezeCart).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([
+          [expect.any(String), { ctCartId: CART_ID, paymentReference: 'payment-1', paymentIntentId: 'pi_1' }],
+        ]);
+      });
+
+      // The cart_id tie binds the PaymentIntent, not the Payment: the Payment is bound to it only by its interfaceId,
+      // which any back-end client of the merchant can write. So the Payment must also be this connector's (ADR-008
+      // Addendum), as a legacy one is with the mode on.
+      test.each([
+        [
+          'made by another API client',
+          () => ({ ...confirmed(undefined), createdBy: { clientId: 'other-backend-client' } }),
+        ],
+        ['with no recorded creator', () => ({ ...confirmed(undefined), createdBy: undefined })],
+        [
+          'carrying another paymentInterface',
+          () => ({ ...confirmed(undefined), paymentMethodInfo: { paymentInterface: 'giftcard-connector' } }),
+        ],
+      ])(
+        "a Payment %s, naming the caller's PaymentIntent: refused before any Stripe call, nothing written, one line",
+        async (_, payment) => {
+          configure({ multiAccountEnabled: false });
+          const update = arrangeConfirm(payment() as CtPayment);
+          const retrieve = jest
+            .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+            .mockResolvedValue({ ...succeeded, metadata: { cart_id: CART_ID } } as never);
+          const piUpdate = jest.spyOn(Stripe.prototype.paymentIntents, 'update');
+
+          await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+            'the payment does not belong to this cart',
+          );
+
+          expect(retrieve).not.toHaveBeenCalled();
+          expect(piUpdate).not.toHaveBeenCalled();
+          expect(update).not.toHaveBeenCalled();
+          expect(CartClient.freezeCart).not.toHaveBeenCalled();
+          expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([
+            [expect.any(String), { ctCartId: CART_ID, paymentReference: 'payment-1', paymentIntentId: 'pi_1' }],
+          ]);
+        },
+      );
+
+      test("the session cart's own payment: approved, written and frozen, as before", async () => {
+        configure({ multiAccountEnabled: false });
+        const update = arrangeConfirm(confirmed(undefined));
+        const retrieve = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockResolvedValue({ ...succeeded, metadata: { cart_id: CART_ID } } as never);
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).resolves.toBe(
+          PaymentModificationStatus.APPROVED,
+        );
+
+        expect(retrieve.mock.calls).toEqual([['pi_1']]);
+        expect(update).toHaveBeenCalled();
+        expect(CartClient.freezeCart).toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([]);
+      });
+    });
+
+    // A legacy Payment (this connector's, nothing recorded on it) is on the default account; its cart is known only
+    // from the PaymentIntent's cart_id metadata, read from the retrieve the confirmation already makes.
+    describe('with the switch on, a legacy Payment', () => {
+      test('on its own cart: confirmed on the default client, one retrieve, the old arguments', async () => {
+        const update = arrangeConfirm(legacy());
+        const retrieve = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockResolvedValue({ ...succeeded, metadata: { cart_id: CART_ID } } as never);
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).resolves.toBe(
+          PaymentModificationStatus.APPROVED,
+        );
+
+        expect(retrieve.mock.calls).toEqual([['pi_1']]);
+        expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+        expect(update).toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([]);
+      });
+
+      test.each([
+        ['moved to another cart (its PaymentIntent names that cart)', { cart_id: 'cart-a' }],
+        ['whose PaymentIntent carries no cart_id', {}],
+      ])('%s: refused after the one retrieve, nothing written, one line', async (_, metadata) => {
+        const update = arrangeConfirm(legacy());
+        const retrieve = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+          .mockResolvedValue({ ...succeeded, metadata } as never);
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+          'the payment does not belong to this cart',
+        );
+
+        expect(retrieve).toHaveBeenCalledTimes(1);
+        expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(CartClient.freezeCart).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([
+          [expect.any(String), { ctCartId: CART_ID, paymentReference: 'payment-1', paymentIntentId: 'pi_1' }],
+        ]);
+      });
+    });
+    // A Payment counts for a cart only if the connector created it for that cart (ADR-029): a shopper can move an
+    // uncharged Payment between their own carts, which would carry one cart's account to another.
+    describe('with the switch on, a Payment that is not the connector Payment of the session cart is refused', () => {
+      test.each([
+        ['moved from another cart', () => confirmed('acct_1Connected', 'cart-a')],
+        ['of the default account, moved from another cart', () => confirmed(undefined, 'cart-a')],
+        ['recording an account but no cart (not legacy)', () => confirmed('acct_1Connected', null)],
+        [
+          'made by a shopper',
+          () => ({ ...confirmed('acct_1Connected'), createdBy: { clientId: 'storefront-client' } }),
+        ],
+        [
+          'carrying another paymentInterface',
+          () => ({ ...confirmed('acct_1Connected'), paymentMethodInfo: { paymentInterface: 'giftcard-connector' } }),
+        ],
+      ])('%s: no Stripe call on any client, nothing written, one line', async (_, payment) => {
+        const update = arrangeConfirm(payment() as CtPayment);
+
+        await expect(service.updatePaymentIntentStripeSuccessful('pi_1', 'payment-1')).rejects.toThrow(
+          'the payment does not belong to this cart',
+        );
+
+        expect(setClient.paymentIntents.retrieve).not.toHaveBeenCalled();
+        expect(Stripe.prototype.paymentIntents.retrieve).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(loadConfiguration).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_OF_THIS_CART]')).toEqual([
+          [expect.any(String), { ctCartId: CART_ID, paymentReference: 'payment-1', paymentIntentId: 'pi_1' }],
+        ]);
+      });
+    });
+  });
+
+  describe('backoffice operations', () => {
+    const notAPaymentIntent = () => Object.assign(new Error('No such payment_intent'), { code: 'resource_missing' });
+
+    test('capture: retrieve and capture on the recorded account, the account in the key', async () => {
+      setClient.paymentIntents.retrieve.mockResolvedValue({
+        ...mockStripeCapturePaymentResult,
+        amount_received: 0,
+      } as never);
+      setClient.paymentIntents.capture.mockResolvedValue(mockStripeCapturePaymentResult as never);
+
+      const result = await service.capturePayment({ payment: ctPayment('acct_1Connected'), amount });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.APPROVED);
+      expect(setClient.paymentIntents.retrieve).toHaveBeenCalledWith('pi_1', { stripeAccount: 'acct_1Connected' });
+      expect(setClient.paymentIntents.capture).toHaveBeenCalledWith(
+        'pi_1',
+        { amount_to_capture: 1000 },
+        { idempotencyKey: 'capture-payment-1-1000-0-p0s1f0-acct_1Connected', stripeAccount: 'acct_1Connected' },
+      );
+      expect(Logger.log.info).toHaveBeenCalledWith(
+        'Payment modification completed.',
+        expect.objectContaining({ account: 'acct_1Connected' }),
+      );
+    });
+
+    test('capture with no account recorded: the default account, with the old arguments', async () => {
+      const retrieve = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+        .mockResolvedValue({ ...mockStripeCapturePaymentResult, amount_received: 0 });
+      const capture = jest
+        .spyOn(Stripe.prototype.paymentIntents, 'capture')
+        .mockResolvedValue(mockStripeCapturePaymentResult);
+
+      await service.capturePayment({ payment: ctPayment(), amount });
+
+      expect(retrieve.mock.calls).toEqual([['pi_1']]);
+      expect(capture).toHaveBeenCalledWith(
+        'pi_1',
+        { amount_to_capture: 1000 },
+        { idempotencyKey: 'capture-payment-1-1000-0-p0s1f0' },
+      );
+      expect(StripeClient.stripeClientForSet).not.toHaveBeenCalled();
+    });
+
+    test("cancel on the recorded account: the set's client, the header, the account in the key", async () => {
+      setClient.paymentIntents.cancel.mockResolvedValue(mockStripeCancelPaymentResult as never);
+
+      const result = await service.cancelPayment({ payment: ctPayment('acct_1Connected') });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.APPROVED);
+      expect(setClient.paymentIntents.cancel).toHaveBeenCalledWith(
+        'pi_1',
+        {},
+        { idempotencyKey: 'cancel-payment-1-p0s1f0-acct_1Connected', stripeAccount: 'acct_1Connected' },
+      );
+    });
+
+    test("refund on a set's own account: no header, the account in the key; multi-operations no longer applies", async () => {
+      configure({ stripeEnableMultiOperations: false });
+      loadConfiguration.mockResolvedValue(
+        snapshotOf({ sets: [EU_SET, { ...MX_SET, capabilities: { multiOperations: true } }] }),
+      );
+      setClient.refunds.create.mockResolvedValue(mockStripeCreateRefundResult as never);
+
+      const result = await service.refundPayment({ payment: ctPayment('acct_1Merchant'), amount });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.RECEIVED);
+      expect(setClient.refunds.create).toHaveBeenCalledWith(
+        { payment_intent: 'pi_1', amount: 1000, metadata: { ct_payment_id: 'payment-1' } },
+        { idempotencyKey: 'refund-payment-1-1000-0-acct_1Merchant' },
+      );
+      expect(Logger.log.info).toHaveBeenCalledWith(
+        'Payment modification completed.',
+        expect.objectContaining({ account: 'acct_1Merchant' }),
+      );
+    });
+
+    test.each([
+      ['malformed', 'not-an-account', 'invalid-recorded-account'],
+      ['no longer configured', 'acct_1Gone', 'account-not-configured'],
+    ])('a %s recorded account rejects capture, cancel and refund with no Stripe call', async (_, account, reason) => {
+      const payment = ctPayment(account);
+
+      const outcomes = [
+        await service.capturePayment({ payment, amount }),
+        await service.cancelPayment({ payment }),
+        await service.refundPayment({ payment, amount }),
+      ];
+
+      expect(outcomes).toEqual([
+        { outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' },
+        { outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' },
+        { outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' },
+      ]);
+      for (const resource of [setClient.paymentIntents, Stripe.prototype.paymentIntents]) {
+        expect(resource.retrieve).not.toHaveBeenCalled();
+        expect(resource.capture).not.toHaveBeenCalled();
+        expect(resource.cancel).not.toHaveBeenCalled();
+      }
+      expect(setClient.refunds.create).not.toHaveBeenCalled();
+      expect(Stripe.prototype.refunds.create).not.toHaveBeenCalled();
+      for (const operation of ['capture', 'cancel', 'refund']) {
+        expect(Logger.log.error).toHaveBeenCalledWith(expect.stringContaining('cannot be used'), {
+          operation,
+          paymentId: 'payment-1',
+          reason,
+          account,
+        });
+      }
+    });
+
+    test('a Stripe resource_missing on the recorded account is a visible rejection naming the account', async () => {
+      setClient.paymentIntents.retrieve.mockRejectedValue(notAPaymentIntent());
+
+      const result = await service.capturePayment({ payment: ctPayment('acct_1Connected'), amount });
+
+      expect(result).toEqual({ outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' });
+      expect(Logger.log.error).toHaveBeenCalledWith(
+        'Error capturing payment in Stripe',
+        expect.objectContaining({ paymentId: 'payment-1', account: 'acct_1Connected' }),
+      );
+    });
+
+    test("a partial capture follows the set's capability, not the environment flag: allowed and sent as non-final", async () => {
+      configure({ stripeEnableMultiOperations: false });
+      withMultiOperations(true);
+      setClient.paymentIntents.retrieve.mockResolvedValue({
+        ...mockStripeCapturePaymentResult,
+        amount_received: 0,
+      } as never);
+      setClient.paymentIntents.capture.mockResolvedValue(mockStripeCapturePaymentResult as never);
+
+      const result = await service.capturePayment({
+        payment: ctPayment('acct_1Connected'),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.APPROVED);
+      expect(setClient.paymentIntents.capture).toHaveBeenCalledWith(
+        'pi_1',
+        { amount_to_capture: 500, final_capture: false },
+        expect.anything(),
+      );
+      expect(Logger.log.info).toHaveBeenCalledWith(
+        'Payment modification completed.',
+        expect.objectContaining({ multiOperationsEnabled: true }),
+      );
+    });
+
+    test("a partial capture with the set's capability off is refused even with the environment flag on", async () => {
+      configure({ stripeEnableMultiOperations: true });
+      withMultiOperations(false);
+      setClient.paymentIntents.retrieve.mockResolvedValue({
+        ...mockStripeCapturePaymentResult,
+        amount_received: 0,
+      } as never);
+
+      const result = await service.capturePayment({
+        payment: ctPayment('acct_1Connected'),
+        amount: { centAmount: 500, currencyCode: 'USD' },
+      });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+      expect(setClient.paymentIntents.capture).not.toHaveBeenCalled();
+    });
+
+    test('through the second of two Payments sharing one PaymentIntent, a capture and a refund Stripe refuses are REJECTED cleanly', async () => {
+      const second = ctPayment('acct_1Connected', { id: 'payment-2' });
+      setClient.paymentIntents.retrieve.mockResolvedValue({
+        ...mockStripeCapturePaymentResult,
+        amount_received: 1000,
+      } as never);
+      setClient.paymentIntents.capture.mockRejectedValue(
+        Object.assign(new Error('This PaymentIntent could not be captured because it has a status of succeeded.'), {
+          code: 'payment_intent_unexpected_state',
+        }),
+      );
+      setClient.refunds.create.mockRejectedValue(
+        Object.assign(new Error('Refund amount is greater than unrefunded amount on charge.'), {
+          code: 'amount_too_large',
+        }),
+      );
+
+      const capture = await service.capturePayment({ payment: second, amount });
+      const refund = await service.refundPayment({ payment: second, amount });
+
+      expect(capture).toEqual({ outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' });
+      expect(refund).toEqual({ outcome: PaymentModificationStatus.REJECTED, pspReference: 'pi_1' });
+      // Keyed on the second Payment, so Stripe judges a real request and never replays the first one's answer.
+      expect(
+        (setClient.paymentIntents.capture.mock.calls[0][2] as { idempotencyKey: string }).idempotencyKey,
+      ).toContain('payment-2');
+    });
+  });
+
+  describe('webhooks', () => {
+    const event = (type: string, object: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) =>
+      ({
+        id: 'evt_1',
+        type,
+        data: {
+          object: { id: 'pi_1', metadata: { ct_payment_id: 'payment-1', ct_store_key: 'store-de' }, ...object },
+          ...extra,
+        },
+      }) as unknown as Stripe.Event;
+    const converted = {
+      id: 'payment-1',
+      pspReference: 'pi_1',
+      paymentMethod: 'card',
+      transactions: [{ type: 'Authorization', state: 'Failure', amount: { centAmount: 1000, currencyCode: 'USD' } }],
+    };
+    const mismatch = (
+      eventType: string,
+      paymentAccount: string | null,
+      eventAccount: string | null = 'acct_1Connected',
+    ) => [
+      expect.stringContaining('[STRIPE_ACCOUNT_MISMATCH]'),
+      { eventId: 'evt_1', eventType, paymentId: 'payment-1', storeKey: 'store-de', eventAccount, paymentAccount },
+    ];
+
+    const warnedTagged = (tag: string) =>
+      (Logger.log.warn as jest.Mock).mock.calls.filter(([message]) => String(message).includes(tag));
+
+    let getPayment: jest.SpiedFunction<typeof DefaultPaymentService.prototype.getPayment>;
+    let update: jest.SpiedFunction<typeof DefaultPaymentService.prototype.updatePayment>;
+    const recorded = (account?: unknown) => getPayment.mockResolvedValue(ctPayment(account));
+
+    beforeEach(() => {
+      jest.spyOn(StripeEventConverter.prototype, 'convert').mockReturnValue(structuredClone(converted) as never);
+      getPayment = jest.spyOn(DefaultPaymentService.prototype, 'getPayment');
+      update = jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue(mockGetPaymentResult);
+      jest.spyOn(DefaultCartService.prototype, 'getCartByPaymentId').mockResolvedValue(mockGetCartResult());
+    });
+
+    test('an event about a payment of another account writes nothing, answers normally and says so', async () => {
+      recorded('acct_1Other');
+
+      await expect(
+        service.processStripeEvent(event('payment_intent.canceled'), CONNECTED_TARGET),
+      ).resolves.toBeUndefined();
+
+      expect(update).not.toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([mismatch('payment_intent.canceled', 'acct_1Other')]);
+    });
+
+    test('an event of the recorded account is processed, and only the Payment it names is written, never another sharing its PaymentIntent', async () => {
+      recorded('acct_1Connected');
+
+      await service.processStripeEvent(event('payment_intent.canceled'), CONNECTED_TARGET);
+
+      expect(getPayment.mock.calls.every(([{ id }]) => id === 'payment-1')).toBe(true);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(expect.objectContaining({ id: 'payment-1' }));
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([]);
+    });
+
+    test('no account recorded is the default account: a default-account event proceeds, a connected one does not', async () => {
+      recorded(undefined);
+
+      await service.processStripeEvent(event('payment_intent.canceled'), {});
+      expect(update).toHaveBeenCalledTimes(1);
+
+      await service.processStripeEvent(event('payment_intent.canceled'), CONNECTED_TARGET);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([mismatch('payment_intent.canceled', null)]);
+    });
+
+    test('a default-account event about a payment recorded on a connected account is a mismatch', async () => {
+      recorded('acct_1Connected');
+
+      await service.processStripeEvent(event('payment_intent.canceled'), {});
+
+      expect(update).not.toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([
+        mismatch('payment_intent.canceled', 'acct_1Connected', null),
+      ]);
+    });
+
+    test('with the switch off, nothing is read for the check and the event is processed as before', async () => {
+      configure({ multiAccountEnabled: false });
+
+      await service.processStripeEvent(event('payment_intent.canceled'), {});
+
+      expect(getPayment).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledTimes(1);
+    });
+
+    test('a recorded value that is not a string belongs to no account: even a default-account event is a mismatch', async () => {
+      recorded(42);
+
+      await expect(service.processStripeEvent(event('payment_intent.canceled'), {})).resolves.toBeUndefined();
+
+      expect(update).not.toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([
+        mismatch('payment_intent.canceled', 'unreadable', null),
+      ]);
+    });
+
+    describe('a Payment that cannot be read for the check because of a transient failure is retried on every path, never answered 200', () => {
+      const unreadable = () =>
+        getPayment.mockRejectedValue(Object.assign(new Error('Service Unavailable'), { httpErrorStatus: 503 }));
+
+      test.each([
+        'payment_intent.succeeded',
+        'payment_intent.canceled',
+        'payment_intent.processing',
+        'charge.refunded',
+      ])('processStripeEvent, %s', async (type) => {
+        unreadable();
+
+        await expect(service.processStripeEvent(event(type), CONNECTED_TARGET)).rejects.toThrow('could not be read');
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      test('processStripeRefundEvent', async () => {
+        unreadable();
+        setClient.refunds.retrieve.mockResolvedValue({
+          id: 're_1',
+          object: 'refund',
+          amount: 500,
+          currency: 'usd',
+          status: 'succeeded',
+          payment_intent: 'pi_1',
+          metadata: { ct_payment_id: 'payment-1' },
+        } as never);
+
+        await expect(
+          service.processStripeRefundEvent(event('refund.updated', { id: 're_1' }), CONNECTED_TARGET),
+        ).rejects.toThrow('could not be read');
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      test('processStripeEventMultipleCaptured', async () => {
+        unreadable();
+
+        await expect(
+          service.processStripeEventMultipleCaptured(event('charge.updated', { id: 'ch_1' }), CONNECTED_TARGET),
+        ).rejects.toThrow('could not be read');
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      test('freezeCartForBankTransfer', async () => {
+        unreadable();
+        const freeze = jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+
+        await expect(
+          service.freezeCartForBankTransfer(
+            event('payment_intent.requires_action', { metadata: { cart_id: 'cart-1', ct_payment_id: 'payment-1' } }),
+            CONNECTED_TARGET,
+          ),
+        ).rejects.toThrow('could not be read');
+        expect(freeze).not.toHaveBeenCalled();
+      });
+
+      test('a real mismatch is still answered normally', async () => {
+        recorded('acct_1Other');
+
+        await expect(
+          service.processStripeEvent(event('payment_intent.succeeded'), CONNECTED_TARGET),
+        ).resolves.toBeUndefined();
+      });
+
+      test('payment_intent.partially_funded keeps its exclusion from redelivery: answered normally, nothing written', async () => {
+        unreadable();
+
+        await expect(
+          service.processStripeEvent(event('payment_intent.partially_funded'), CONNECTED_TARGET),
+        ).resolves.toBeUndefined();
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      test('the bank-transfer cart freeze keeps the payment_intent.partially_funded exclusion too: answered normally, the cart not frozen', async () => {
+        unreadable();
+        const freeze = jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+
+        await expect(
+          service.freezeCartForBankTransfer(
+            event('payment_intent.partially_funded', { metadata: { cart_id: 'cart-1', ct_payment_id: 'payment-1' } }),
+            CONNECTED_TARGET,
+          ),
+        ).resolves.toBeUndefined();
+        expect(freeze).not.toHaveBeenCalled();
+      });
+
+      const readFailedLine = (eventType: string, status: number | null) => [
+        expect.stringContaining('[STRIPE_ACCOUNT_CHECK_READ_FAILED]'),
+        {
+          eventId: 'evt_1',
+          eventType,
+          paymentId: 'payment-1',
+          stripePaymentIntentId: 'pi_1',
+          account: 'acct_1Connected',
+          status,
+        },
+      ];
+
+      // Decided by the structured status, never the message: only a payment that does not exist is terminal, every
+      // other failure is redelivered. The id is URI-encoded into the read's path, so a malformed id is a 404; a 400 on
+      // this read is the token endpoint refusing the credentials or their scope, a credential fault like a 401 or 403.
+      test.each([
+        ['a 503', Object.assign(new Error('Service Unavailable'), { httpErrorStatus: 503 }), 503],
+        ['a 500', Object.assign(new Error('Internal Server Error'), { httpErrorStatus: 500 }), 500],
+        ['a 504', Object.assign(new Error('Gateway Timeout'), { httpErrorStatus: 504 }), 504],
+        [
+          'a network error, status 0, with its code only in cause',
+          Object.assign(new Error('fetch failed'), {
+            code: 'CommercetoolsAPIError',
+            httpErrorStatus: 0,
+            cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+          }),
+          0,
+        ],
+        ['a 401', Object.assign(new Error('invalid_token'), { code: 'invalid_token', httpErrorStatus: 401 }), 401],
+        [
+          'a 403',
+          Object.assign(new Error('Insufficient scope'), { code: 'insufficient_scope', httpErrorStatus: 403 }),
+          403,
+        ],
+        [
+          'a 400 from the token endpoint, a credential or scope fault',
+          Object.assign(new Error('invalid_scope'), { code: 'CommercetoolsAPIError', httpErrorStatus: 400 }),
+          400,
+        ],
+        ['a failure with no status at all', new Error('socket hang up'), null],
+      ])(
+        '%s is redelivered, writes nothing, and its line carries the status, never the message',
+        async (_, error, status) => {
+          getPayment.mockRejectedValue(error);
+
+          await expect(service.processStripeEvent(event('payment_intent.succeeded'), CONNECTED_TARGET)).rejects.toThrow(
+            'could not be read',
+          );
+          expect(update).not.toHaveBeenCalled();
+          expect(warnedTagged('[STRIPE_ACCOUNT_CHECK_READ_FAILED]')).toEqual([
+            readFailedLine('payment_intent.succeeded', status),
+          ]);
+          expect(linesTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([]);
+        },
+      );
+    });
+
+    describe('a Payment that does not exist is terminal: nothing written, answered normally, its own line', () => {
+      const notFoundError = (id = 'payment-1') =>
+        Object.assign(new Error(`The Resource with ID '${id}' was not found.`), {
+          code: 'ResourceNotFound',
+          httpErrorStatus: 404,
+        });
+      const notFound = () => getPayment.mockRejectedValue(notFoundError());
+      const notFoundLine = (
+        eventType: string,
+        failure = 'not_found',
+        status: number | null = 404,
+        stripePaymentIntentId: string | null = 'pi_1',
+      ) => [
+        expect.stringContaining('[STRIPE_PAYMENT_NOT_FOUND]'),
+        {
+          eventId: 'evt_1',
+          eventType,
+          paymentId: 'payment-1',
+          stripePaymentIntentId,
+          account: 'acct_1Connected',
+          failure,
+          status,
+        },
+      ];
+
+      test('payment_intent.succeeded is logged at error: a charge with no commercetools Payment is money taken without a record', async () => {
+        notFound();
+
+        await expect(
+          service.processStripeEvent(event('payment_intent.succeeded'), CONNECTED_TARGET),
+        ).resolves.toBeUndefined();
+
+        expect(update).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([notFoundLine('payment_intent.succeeded')]);
+        expect(warnedTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([]);
+      });
+
+      test.each(['payment_intent.canceled', 'payment_intent.processing', 'payment_intent.partially_funded'])(
+        'processStripeEvent, %s, is logged at warn',
+        async (type) => {
+          notFound();
+
+          await expect(service.processStripeEvent(event(type), CONNECTED_TARGET)).resolves.toBeUndefined();
+
+          expect(update).not.toHaveBeenCalled();
+          expect(warnedTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([notFoundLine(type)]);
+          expect(linesTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([]);
+        },
+      );
+
+      test('processStripeRefundEvent names the PaymentIntent of the refund', async () => {
+        notFound();
+        setClient.refunds.retrieve.mockResolvedValue({
+          id: 're_1',
+          object: 'refund',
+          amount: 500,
+          currency: 'usd',
+          status: 'succeeded',
+          payment_intent: 'pi_1',
+          metadata: { ct_payment_id: 'payment-1' },
+        } as never);
+
+        await expect(
+          service.processStripeRefundEvent(
+            event('refund.updated', { id: 're_1', payment_intent: 'pi_1' }),
+            CONNECTED_TARGET,
+          ),
+        ).resolves.toBeUndefined();
+
+        expect(update).not.toHaveBeenCalled();
+        expect(warnedTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([notFoundLine('refund.updated')]);
+      });
+
+      test('processStripeEventMultipleCaptured', async () => {
+        notFound();
+
+        await expect(
+          service.processStripeEventMultipleCaptured(event('charge.updated', { id: 'ch_1' }), CONNECTED_TARGET),
+        ).resolves.toBeUndefined();
+        expect(update).not.toHaveBeenCalled();
+      });
+
+      test('freezeCartForBankTransfer', async () => {
+        notFound();
+        const freeze = jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+
+        await expect(
+          service.freezeCartForBankTransfer(
+            event('payment_intent.requires_action', { metadata: { cart_id: 'cart-1', ct_payment_id: 'payment-1' } }),
+            CONNECTED_TARGET,
+          ),
+        ).resolves.toBeUndefined();
+        expect(freeze).not.toHaveBeenCalled();
+      });
+
+      test('a not-found whose message happens to carry a retryable-looking number is still terminal', async () => {
+        getPayment.mockRejectedValue(notFoundError('a5029f00-4090-4503-9429-000000000000'));
+
+        await expect(
+          service.processStripeEvent(event('payment_intent.canceled'), CONNECTED_TARGET),
+        ).resolves.toBeUndefined();
+        expect(warnedTagged('[STRIPE_PAYMENT_NOT_FOUND]')).toEqual([notFoundLine('payment_intent.canceled')]);
+      });
+    });
+
+    test('the paid flow reads the charge and writes the order id on the event account', async () => {
+      recorded('acct_1Connected');
+      const cart = {
+        id: 'cart-1',
+        version: 1,
+        cartState: 'Active',
+        totalPrice: { centAmount: 13200, currencyCode: 'USD' },
+      } as Cart;
+      jest.spyOn(DefaultCartService.prototype, 'getCartByPaymentId').mockResolvedValue(cart);
+      jest.spyOn(StripeEventConverter.prototype, 'convert').mockReturnValue({ ...converted, transactions: [] });
+      setClient.charges.retrieve.mockResolvedValue({} as never);
+      jest.spyOn(StripePaymentService.prototype, 'updateCartAddress').mockResolvedValue(cart);
+      const createOrder = jest.spyOn(StripePaymentService.prototype, 'createOrder').mockResolvedValue();
+
+      await service.processStripeEvent(
+        event('payment_intent.succeeded', {
+          amount: 13200,
+          amount_received: 13200,
+          currency: 'usd',
+          latest_charge: 'ch_1',
+          capture_method: 'automatic',
+        }),
+        CONNECTED_TARGET,
+      );
+
+      expect(setClient.charges.retrieve).toHaveBeenCalledWith('ch_1', { stripeAccount: 'acct_1Connected' });
+      expect(Stripe.prototype.charges.retrieve).not.toHaveBeenCalled();
+      expect(createOrder).toHaveBeenCalledWith(expect.objectContaining({ target: CONNECTED_TARGET }));
+    });
+
+    test('a multicapture lookup lists balance transactions on the event account', async () => {
+      recorded('acct_1Connected');
+      setClient.balanceTransactions.list.mockResolvedValue({ data: [] } as never);
+
+      await service.processStripeEvent(
+        event('payment_intent.canceled', {
+          capture_method: 'manual',
+          latest_charge: 'ch_1',
+          payment_method_options: { card: { request_multicapture: 'if_available' } },
+        }),
+        CONNECTED_TARGET,
+      );
+
+      expect(setClient.balanceTransactions.list).toHaveBeenCalledWith(
+        { source: 'ch_1', limit: 10 },
+        { stripeAccount: 'acct_1Connected' },
+      );
+    });
+
+    test('createOrder writes the order id on the target account, the account in both keys', async () => {
+      jest.spyOn(OrderClient, 'createOrderFromCart').mockResolvedValue(orderMock);
+      setClient.paymentIntents.update.mockResolvedValue({} as never);
+      setClient.subscriptions.update.mockResolvedValue({} as never);
+
+      await service.createOrder({
+        cart: mockGetCartResult(),
+        paymentIntentId: 'pi_1',
+        subscriptionId: 'sub_1',
+        target: OWN_TARGET,
+      });
+
+      expect(setClient.paymentIntents.update).toHaveBeenCalledWith('pi_1', expect.anything(), {
+        idempotencyKey: expect.stringMatching(/^payment-intent-metadata-pi_1-[0-9a-f]{32}-acct_1Merchant$/),
+      });
+      expect(setClient.subscriptions.update).toHaveBeenCalledWith('sub_1', expect.anything(), {
+        idempotencyKey: expect.stringMatching(/^subscription-metadata-sub_1-[0-9a-f]{32}-acct_1Merchant$/),
+      });
+      expect(Stripe.prototype.paymentIntents.update).not.toHaveBeenCalled();
+    });
+
+    describe('bank transfer cart freeze', () => {
+      const requiresAction = (metadata: Record<string, string>) =>
+        ({
+          id: 'evt_1',
+          type: 'payment_intent.requires_action',
+          data: { object: { id: 'pi_1', metadata } },
+        }) as unknown as Stripe.Event;
+      let getCart: jest.SpiedFunction<typeof DefaultCartService.prototype.getCart>;
+      let freeze: jest.SpiedFunction<typeof CartClient.freezeCart>;
+
+      beforeEach(() => {
+        getCart = jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(mockGetCartResult());
+        freeze = jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+      });
+
+      test('a payment of another account: its cart is not frozen, and each checked handler says so once', async () => {
+        recorded('acct_1Other');
+        const pending = requiresAction({ cart_id: 'cart-1', ct_payment_id: 'payment-1', ct_store_key: 'store-de' });
+
+        await service.processStripeEvent(pending, CONNECTED_TARGET);
+        await service.freezeCartForBankTransfer(pending, CONNECTED_TARGET);
+
+        expect(getCart).not.toHaveBeenCalled();
+        expect(freeze).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([
+          mismatch('payment_intent.requires_action', 'acct_1Other'),
+          mismatch('payment_intent.requires_action', 'acct_1Other'),
+        ]);
+      });
+
+      test("a payment of the event account: the payment's own cart is frozen", async () => {
+        recorded('acct_1Connected');
+        const cart = { ...mockGetCartResult(), id: 'cart-1' };
+        const byPayment = jest.spyOn(DefaultCartService.prototype, 'getCartByPaymentId').mockResolvedValue(cart);
+
+        await service.freezeCartForBankTransfer(
+          requiresAction({ cart_id: 'cart-1', ct_payment_id: 'payment-1' }),
+          CONNECTED_TARGET,
+        );
+
+        expect(byPayment).toHaveBeenCalledWith({ paymentId: 'payment-1' });
+        expect(getCart).not.toHaveBeenCalled();
+        expect(freeze).toHaveBeenCalledWith(cart);
+      });
+
+      test("a PaymentIntent naming another cart than its payment's: nothing is frozen, and it is a mismatch", async () => {
+        recorded('acct_1Connected');
+        jest
+          .spyOn(DefaultCartService.prototype, 'getCartByPaymentId')
+          .mockResolvedValue({ ...mockGetCartResult(), id: 'cart-of-the-payment' });
+
+        await expect(
+          service.freezeCartForBankTransfer(
+            requiresAction({ cart_id: 'cart-of-another-store', ct_payment_id: 'payment-1', ct_store_key: 'store-de' }),
+            CONNECTED_TARGET,
+          ),
+        ).resolves.toBeUndefined();
+
+        expect(getCart).not.toHaveBeenCalled();
+        expect(freeze).not.toHaveBeenCalled();
+        expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([
+          [
+            expect.stringContaining('names a cart that is not the cart of the payment'),
+            {
+              eventId: 'evt_1',
+              eventType: 'payment_intent.requires_action',
+              paymentId: 'payment-1',
+              storeKey: 'store-de',
+              eventCartId: 'cart-of-another-store',
+              paymentCartId: 'cart-of-the-payment',
+            },
+          ],
+        ]);
+      });
+
+      test('with the switch on, a PaymentIntent naming no payment freezes nothing; with it off, as before', async () => {
+        const noPayment = requiresAction({ cart_id: 'cart-1' });
+
+        await service.freezeCartForBankTransfer(noPayment, CONNECTED_TARGET);
+        expect(freeze).not.toHaveBeenCalled();
+        expect(Logger.log.warn).toHaveBeenCalledWith(
+          expect.stringContaining('no commercetools payment id'),
+          expect.objectContaining({ stripePaymentIntentId: 'pi_1' }),
+        );
+
+        configure({ multiAccountEnabled: false });
+        await service.freezeCartForBankTransfer(noPayment);
+        expect(freeze).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    test('a refund of another account writes nothing and is not retried', async () => {
+      recorded('acct_1Other');
+      setClient.refunds.retrieve.mockResolvedValue({
+        ...{
+          id: 're_1',
+          object: 'refund',
+          amount: 500,
+          currency: 'usd',
+          status: 'succeeded',
+          payment_intent: 'pi_1',
+          metadata: { ct_payment_id: 'payment-1' },
+        },
+        status: 'failed',
+      } as never);
+      const refundFailed = event('refund.failed', {
+        id: 're_1',
+        metadata: { ct_payment_id: 'payment-1', ct_store_key: 'store-de' },
+      });
+
+      await expect(service.processStripeRefundEvent(refundFailed, CONNECTED_TARGET)).resolves.toBeUndefined();
+
+      expect(update).not.toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([mismatch('refund.failed', 'acct_1Other')]);
+    });
+
+    test('a refund of the event account is read on that account and recorded with its own id and amount', async () => {
+      recorded('acct_1Connected');
+      setClient.refunds.retrieve.mockResolvedValue({
+        id: 're_1',
+        object: 'refund',
+        amount: 500,
+        currency: 'usd',
+        status: 'succeeded',
+        payment_intent: 'pi_1',
+        metadata: { ct_payment_id: 'payment-1' },
+      } as never);
+
+      await service.processStripeRefundEvent(event('refund.created', { id: 're_1' }), CONNECTED_TARGET);
+
+      expect(setClient.refunds.retrieve).toHaveBeenCalledWith('re_1', undefined, { stripeAccount: 'acct_1Connected' });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith({
+        id: 'payment-1',
+        transaction: {
+          type: 'Refund',
+          state: 'Success',
+          amount: { centAmount: 500, currencyCode: 'USD' },
+          interactionId: 're_1',
+        },
+      });
+    });
+
+    test('a multicapture event of another account writes nothing', async () => {
+      recorded('acct_1Other');
+      const captured = event(
+        'charge.updated',
+        { id: 'ch_1', captured: false, amount_captured: 500, currency: 'usd', balance_transaction: 'txn_1' },
+        { previous_attributes: { amount_captured: 0 } },
+      );
+
+      await service.processStripeEventMultipleCaptured(captured, CONNECTED_TARGET);
+
+      expect(update).not.toHaveBeenCalled();
+      expect(linesTagged('[STRIPE_ACCOUNT_MISMATCH]')).toEqual([mismatch('charge.updated', 'acct_1Other')]);
+    });
+  });
+});
+
+// SB3-285 (SAT-38591): commercetools keeps ISK and UGX in whole units (fractionDigits 0) while Stripe's API takes
+// both in a two-decimal representation (5 ISK = 500). Passing centAmount through made Stripe collect 1% of the cart
+// and the guard, comparing the same raw integer on both sides, created the full-value order. Reproduced live
+// 2026-12-02 against 1d8299f: a 50,000 ISK cart settled 500 ISK and produced a Paid order.
+describe('stripe-payment.service — Stripe amount scaling for ISK/UGX (SB3-285)', () => {
+  const opts: StripePaymentServiceOptions = {
+    ctCartService: paymentSDK.ctCartService,
+    ctPaymentService: paymentSDK.ctPaymentService,
+    ctOrderService: paymentSDK.ctOrderService,
+  };
+  const stripePaymentService: StripePaymentService = new StripePaymentService(opts);
+
+  const money = (centAmount: number, currencyCode: string, fractionDigits: number) => ({
+    type: 'centPrecision' as const,
+    centAmount,
+    currencyCode,
+    fractionDigits,
+  });
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+    jest.spyOn(Context, 'getCartIdFromContext').mockReturnValue('session-cart-id');
+    Stripe.prototype.paymentIntents = {
+      create: jest.fn(),
+      update: jest.fn(),
+      cancel: jest.fn(),
+      capture: jest.fn(),
+      retrieve: jest.fn(),
+    } as unknown as Stripe.PaymentIntentsResource;
+    Stripe.prototype.refunds = { create: jest.fn(), list: jest.fn() } as unknown as Stripe.RefundsResource;
+    Stripe.prototype.charges = { retrieve: jest.fn() } as unknown as Stripe.ChargesResource;
+    // SB3-250: a purchase checks the stored Stripe customer in Stripe before using it; this is that customer.
+    Stripe.prototype.customers = {
+      retrieve: jest
+        .fn()
+        .mockResolvedValue({ id: mockStripeCustomerId, metadata: { ct_customer_id: mockCtCustomerId } }),
+    } as unknown as Stripe.CustomersResource;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('PaymentIntent creation', () => {
+    const arrangeCreate = (amount: ReturnType<typeof money>) => {
+      jest.spyOn(Config, 'getConfig').mockReturnValue({
+        projectKey: 'test-project',
+        stripeCaptureMethod: 'automatic',
+        stripePaymentFlow: 'deferred',
+      } as ReturnType<typeof Config.getConfig>);
+      mockCartPaymentReads();
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(mockGetCartResult());
+      jest.spyOn(StripeCustomerService.prototype, 'getCtCustomer').mockResolvedValue(mockCtCustomerData);
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(amount);
+      jest
+        .spyOn(CtPaymentCreationService.prototype, 'handleCtPaymentCreation')
+        .mockResolvedValue(mockGetPaymentResult.id);
+      return jest.spyOn(Stripe.prototype.paymentIntents, 'create').mockResolvedValue(mockStripeCreatePaymentResult);
+    };
+
+    test.each([
+      ['ISK', 50000, 5000000, 0],
+      ['UGX', 500000, 50000000, 0],
+      ['MGA', 1000000, 10000, 2],
+    ])('a %s cart of %i is sent to Stripe as %i', async (currencyCode, centAmount, stripeAmount, fractionDigits) => {
+      const create = arrangeCreate(money(centAmount, currencyCode, fractionDigits));
+
+      await stripePaymentService.createPaymentIntent();
+
+      expect((create.mock.calls[0][0] as Stripe.PaymentIntentCreateParams).amount).toBe(stripeAmount);
+    });
+
+    test.each([
+      ['USD', 2, 150000],
+      ['JPY', 0, 5000],
+    ])('a %s cart is sent unchanged', async (currencyCode, fractionDigits, centAmount) => {
+      const create = arrangeCreate(money(centAmount, currencyCode, fractionDigits));
+
+      await stripePaymentService.createPaymentIntent();
+
+      expect((create.mock.calls[0][0] as Stripe.PaymentIntentCreateParams).amount).toBe(centAmount);
+    });
+  });
+
+  describe('payment_intent.succeeded guard', () => {
+    const converted = { id: 'paymentId', pspReference: 'paymentIntentId', paymentMethod: 'payment', transactions: [] };
+    const run = async (pi: Partial<Stripe.PaymentIntent>, totalPrice: ReturnType<typeof money>) => {
+      const event: Stripe.Event = {
+        ...mockEvent__paymentIntent_succeeded_captureMethodManual,
+        data: { object: { ...mockEvent__paymentIntent_succeeded_captureMethodManual.data.object, ...pi } },
+      };
+      const cart = { id: 'mock-cart-id', version: 1, cartState: 'Active', totalPrice } as unknown as Cart;
+      jest.spyOn(StripeEventConverter.prototype, 'convert').mockReturnValue(converted);
+      jest.spyOn(DefaultCartService.prototype, 'getCartByPaymentId').mockResolvedValue(cart);
+      jest.spyOn(Stripe.prototype.charges, 'retrieve').mockResolvedValue({} as Stripe.Response<Stripe.Charge>);
+      jest.spyOn(StripePaymentService.prototype, 'updateCartAddress').mockResolvedValue(cart);
+      const createOrderSpy = jest.spyOn(StripePaymentService.prototype, 'createOrder').mockResolvedValue();
+      await stripePaymentService.processStripeEvent(event);
+      return createOrderSpy;
+    };
+
+    test('refuses the order when Stripe collected 1% of an ISK cart (the reported under-collection)', async () => {
+      const createOrder = await run({ amount: 50000, amount_received: 50000, currency: 'isk' }, money(50000, 'ISK', 0));
+
+      expect(createOrder).not.toHaveBeenCalled();
+    });
+
+    test('refuses the order when Stripe collected 1% of a UGX cart', async () => {
+      const createOrder = await run(
+        { amount: 500000, amount_received: 500000, currency: 'ugx' },
+        money(500000, 'UGX', 0),
+      );
+
+      expect(createOrder).not.toHaveBeenCalled();
+    });
+
+    test('creates the order when Stripe collected the full ISK value', async () => {
+      const createOrder = await run(
+        { amount: 5000000, amount_received: 5000000, currency: 'isk' },
+        money(50000, 'ISK', 0),
+      );
+
+      expect(createOrder).toHaveBeenCalled();
+    });
+
+    test('refuses the order when Stripe collected 100x an MGA cart (the reverse direction)', async () => {
+      const createOrder = await run(
+        { amount: 1000000, amount_received: 1000000, currency: 'mga' },
+        money(1000000, 'MGA', 2),
+      );
+
+      expect(createOrder).not.toHaveBeenCalled();
+    });
+
+    test('creates the order when Stripe collected the MGA cart in whole ariary', async () => {
+      const createOrder = await run(
+        { amount: 10000, amount_received: 10000, currency: 'mga' },
+        money(1000000, 'MGA', 2),
+      );
+
+      expect(createOrder).toHaveBeenCalled();
+    });
+
+    test('JPY is unchanged: the same integer on both sides creates the order', async () => {
+      const createOrder = await run({ amount: 5000, amount_received: 5000, currency: 'jpy' }, money(5000, 'JPY', 0));
+
+      expect(createOrder).toHaveBeenCalled();
+    });
+  });
+
+  describe('backoffice operations', () => {
+    const paymentIn = (currencyCode: string, centAmount: number, transactions: { type: string; state: string }[]) =>
+      ({
+        ...mockGetPaymentResult,
+        id: 'ct-payment-1',
+        interfaceId: 'pi_1',
+        amountPlanned: money(centAmount, currencyCode, currencyCode === 'USD' ? 2 : 0),
+        transactions: transactions.map((tx, i) => ({
+          id: `tx-${i}`,
+          ...tx,
+          amount: money(centAmount, currencyCode, currencyCode === 'USD' ? 2 : 0),
+        })),
+      }) as unknown as typeof mockGetPaymentResult;
+
+    const arrangeCapture = () => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      jest
+        .spyOn(Stripe.prototype.paymentIntents, 'retrieve')
+        .mockResolvedValue({ ...mockStripeCapturePaymentResult, amount_received: 0 });
+      return jest.spyOn(Stripe.prototype.paymentIntents, 'capture').mockResolvedValue(mockStripeCapturePaymentResult);
+    };
+
+    test.each([
+      ['ISK', 50000, 5000000],
+      ['UGX', 500000, 50000000],
+    ])(
+      'a capture of %s %i asks Stripe for %i and keeps its idempotency key in commercetools units',
+      async (currencyCode, centAmount, stripeAmount) => {
+        const capture = arrangeCapture();
+
+        await stripePaymentService.capturePayment({
+          payment: paymentIn(currencyCode, centAmount, [{ type: 'Authorization', state: 'Success' }]),
+          amount: { centAmount, currencyCode },
+        });
+
+        expect((capture.mock.calls[0][1] as Stripe.PaymentIntentCaptureParams).amount_to_capture).toBe(stripeAmount);
+        expect((capture.mock.calls[0][2] as { idempotencyKey: string }).idempotencyKey).toMatch(
+          new RegExp(`^capture-ct-payment-1-${centAmount}-`),
+        );
+      },
+    );
+
+    test.each([
+      ['ISK', 50000, 5000000],
+      ['UGX', 500000, 50000000],
+    ])('a refund of %s %i asks Stripe for %i', async (currencyCode, centAmount, stripeAmount) => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+      await stripePaymentService.refundPayment({
+        payment: paymentIn(currencyCode, centAmount, [{ type: 'Charge', state: 'Success' }]),
+        amount: { centAmount, currencyCode },
+      });
+
+      expect((refund.mock.calls[0][0] as Stripe.RefundCreateParams).amount).toBe(stripeAmount);
+      expect((refund.mock.calls[0][1] as { idempotencyKey: string }).idempotencyKey).toBe(
+        `refund-ct-payment-1-${centAmount}-0`,
+      );
+    });
+
+    // SB3-285 (ADR-031 §5): the request's currencyCode is a free string from the operations body. A payment and its
+    // PaymentIntent have one currency, so a capture or refund naming another one is refused before Stripe is called;
+    // the amount is scaled by the payment's currency in any case.
+    test.each([
+      ['an ISK payment, request says USD', 'ISK', 'USD', 50000],
+      ['a USD payment, request says ISK', 'USD', 'ISK', 1000],
+    ])('a refund on %s is rejected without calling Stripe', async (_case, paymentCurrency, requestCurrency, cent) => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+      const result = await stripePaymentService.refundPayment({
+        payment: paymentIn(paymentCurrency, cent, [{ type: 'Charge', state: 'Success' }]),
+        amount: { centAmount: cent, currencyCode: requestCurrency },
+      });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+      expect(refund).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['an ISK payment, request says USD', 'ISK', 'USD', 50000],
+      ['a USD payment, request says ISK', 'USD', 'ISK', 1000],
+    ])('a capture on %s is rejected without calling Stripe', async (_case, paymentCurrency, requestCurrency, cent) => {
+      const capture = arrangeCapture();
+
+      const result = await stripePaymentService.capturePayment({
+        payment: paymentIn(paymentCurrency, cent, [{ type: 'Authorization', state: 'Success' }]),
+        amount: { centAmount: cent, currencyCode: requestCurrency },
+      });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+      expect(capture).not.toHaveBeenCalled();
+    });
+
+    // SB3-307 (R-160): MGA divides, so a fraction of an ariary must be rounded in the operation's direction, and
+    // partial operations must add up to what Stripe holds. A 100.50 MGA payment is a PaymentIntent of 101.
+    describe('MGA with a fraction of an ariary', () => {
+      const mgaPayment = (transactions: { type: string; state: string }[]) =>
+        ({
+          ...paymentIn('MGA', 10050, transactions),
+          amountPlanned: money(10050, 'MGA', 2),
+        }) as unknown as typeof mockGetPaymentResult;
+      const chargeWith = (amountCaptured: number, amountRefunded: number) =>
+        jest.spyOn(Stripe.prototype.paymentIntents, 'retrieve').mockResolvedValue({
+          ...mockStripeCapturePaymentResult,
+          latest_charge: { id: 'ch_1', amount_captured: amountCaptured, amount_refunded: amountRefunded },
+        } as unknown as Stripe.Response<Stripe.PaymentIntent>);
+
+      test('two partial refunds of 50.25 send 50 then the 51 left, so they add up to the 101 collected', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+        chargeWith(101, 0);
+        await stripePaymentService.refundPayment({
+          payment: mgaPayment([{ type: 'Charge', state: 'Success' }]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+        chargeWith(101, 50);
+        await stripePaymentService.refundPayment({
+          payment: mgaPayment([
+            { type: 'Charge', state: 'Success' },
+            { type: 'Refund', state: 'Success' },
+          ]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+
+        expect((refund.mock.calls[0][0] as Stripe.RefundCreateParams).amount).toBe(50);
+        expect((refund.mock.calls[1][0] as Stripe.RefundCreateParams).amount).toBe(51);
+      });
+
+      test('a partial refund that does not close the payment never returns more than asked (rounded down)', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+        chargeWith(101, 0);
+
+        await stripePaymentService.refundPayment({
+          payment: mgaPayment([{ type: 'Charge', state: 'Success' }]),
+          amount: { centAmount: 2075, currencyCode: 'MGA' },
+        });
+
+        expect((refund.mock.calls[0][0] as Stripe.RefundCreateParams).amount).toBe(20);
+      });
+
+      // R-232 (SB3-307): the capture clamp and the closing refund absorb only the rounding — at most one ariary over
+      // what is still capturable or refundable. A larger request goes to Stripe as asked and Stripe refuses it; it is
+      // never shrunk to fit and reported done.
+      const capturableWith = (amountReceived: number, amountCapturable: number) =>
+        jest.spyOn(Stripe.prototype.paymentIntents, 'retrieve').mockResolvedValue({
+          ...mockStripeCapturePaymentResult,
+          amount_received: amountReceived,
+          amount_capturable: amountCapturable,
+        } as Stripe.Response<Stripe.PaymentIntent>);
+      const captureOf = async (centAmount: number) => {
+        const capture = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'capture')
+          .mockResolvedValue(mockStripeCapturePaymentResult);
+        await stripePaymentService.capturePayment({
+          payment: mgaPayment([{ type: 'Authorization', state: 'Success' }]),
+          amount: { centAmount, currencyCode: 'MGA' },
+        });
+        return (capture.mock.calls[0][1] as Stripe.PaymentIntentCaptureParams).amount_to_capture;
+      };
+      const refundOf = async (centAmount: number) => {
+        const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+        await stripePaymentService.refundPayment({
+          payment: mgaPayment([{ type: 'Charge', state: 'Success' }]),
+          amount: { centAmount, currencyCode: 'MGA' },
+        });
+        return (refund.mock.calls[0][0] as Stripe.RefundCreateParams).amount;
+      };
+
+      test('R-232: an oversized MGA capture (20000 against 101 capturable) is not clamped; Stripe refuses it', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(0, 101);
+
+        expect(await captureOf(2000000)).toBe(20000);
+      });
+
+      test('R-232: a capture two ariary over what is capturable is sent as asked, not clamped', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(0, 50);
+
+        expect(await captureOf(5150)).toBe(52);
+      });
+
+      test('R-232: nothing capturable left → the capture is sent as asked (no clamp to zero)', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(101, 0);
+
+        expect(await captureOf(5025)).toBe(51);
+      });
+
+      test('R-232: the fourth capture of 25.25 (26 against 23 capturable) is sent as asked: past one ariary, Stripe refuses it (KI-084 limit)', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(78, 23);
+
+        expect(await captureOf(2525)).toBe(26);
+      });
+
+      test('R-232: an oversized MGA refund (1,000,000 MGA against 101 refundable) is not turned into a closing refund', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        chargeWith(101, 0);
+
+        expect(await refundOf(100000000)).toBe(1000000);
+      });
+
+      test('R-232: a refund two ariary over what is refundable is not a closing refund (rounded down, Stripe refuses it)', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        chargeWith(101, 50);
+
+        expect(await refundOf(5250)).toBe(52);
+      });
+
+      test('R-232: a refund that reaches what is refundable within the fraction closes it (50.25 against 51 → 51)', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        chargeWith(101, 50);
+
+        expect(await refundOf(5025)).toBe(51);
+      });
+
+      // R-232, review of PR #438 (R-001): only the fraction is absorbed. A whole-ariary request one over what is left is
+      // a real excess and goes to Stripe as asked.
+      test('R-232 (fails before): a whole-ariary capture one over what is capturable (102.00 against 101) is not clamped', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(0, 101);
+
+        expect(await captureOf(10200)).toBe(102);
+      });
+
+      test('R-232 (fails before): a whole-ariary refund one over what is refundable (51.00 against 50) is not a closing refund', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        chargeWith(101, 51);
+
+        expect(await refundOf(5100)).toBe(51);
+      });
+
+      test('R-232 (preservation): a capture whose fraction alone exceeds what is capturable (50.75 against 50) takes the 50', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(51, 50);
+
+        expect(await captureOf(5075)).toBe(50);
+      });
+
+      test('R-232 (preservation): a whole-ariary refund of exactly what is refundable (51.00 against 51) closes it', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        chargeWith(101, 50);
+
+        expect(await refundOf(5100)).toBe(51);
+      });
+
+      test('R-232: the third of three captures of 10.01 (11 against 9 capturable) is sent as asked: the limit starts at three', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        capturableWith(22, 9);
+
+        expect(await captureOf(1001)).toBe(11);
+      });
+
+      // R-234 (SB3-307, ADR-031 §6): where the Stripe amount depends on the live state, a retry after a lost response —
+      // or a distinct operation sharing the key (KI-051, KI-060) — can compute another amount under the same key, and
+      // Stripe refuses the key (measured in test mode 2026-12-14: `idempotency_error`). Whether the earlier operation
+      // went through cannot be told apart from another one made under that key, so the answer stays REJECTED, nothing
+      // is executed twice, and a warning tells the operator to check the payment in Stripe.
+      // The real error classes (the module is mocked here): the shape the code reads is the library's own.
+      const StripeErrors = (jest.requireActual('stripe') as { errors: typeof Stripe.errors }).errors;
+      const idempotencyMismatch = () =>
+        new StripeErrors.StripeIdempotencyError({
+          type: 'idempotency_error',
+          message: 'Keys for idempotent requests can only be used with the same parameters they were first used with.',
+        });
+
+      test('R-234: a refund retried under its key with another amount is REJECTED with a warning, never executed twice', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const refund = jest.spyOn(Stripe.prototype.refunds, 'create');
+        refund.mockResolvedValueOnce(mockStripeCreateRefundResult);
+        refund.mockRejectedValueOnce(idempotencyMismatch());
+        const payment = mgaPayment([
+          { type: 'Charge', state: 'Success' },
+          { type: 'Refund', state: 'Success' },
+        ]);
+
+        chargeWith(101, 50); // 51 refundable: 50.25 closes it → 51
+        await stripePaymentService.refundPayment({ payment, amount: { centAmount: 5025, currencyCode: 'MGA' } });
+        // The response was lost; the refund went through, the webhook has not recorded it: the retry computes 50.
+        chargeWith(101, 101);
+        const retry = await stripePaymentService.refundPayment({
+          payment,
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+
+        const [first, second] = refund.mock.calls;
+        expect((second[1] as Stripe.RequestOptions).idempotencyKey).toBe(
+          (first[1] as Stripe.RequestOptions).idempotencyKey,
+        );
+        expect((first[0] as Stripe.RefundCreateParams).amount).toBe(51);
+        expect((second[0] as Stripe.RefundCreateParams).amount).toBe(50);
+        expect((first[0] as Stripe.RefundCreateParams).metadata).toEqual({ ct_payment_id: payment.id });
+        expect(Stripe.prototype.refunds.list).not.toHaveBeenCalled();
+        expect(retry.outcome).toBe(PaymentModificationStatus.REJECTED);
+        expect(Logger.log.warn).toHaveBeenCalledWith(
+          expect.stringContaining('check the payment in Stripe'),
+          expect.objectContaining({ paymentId: payment.id, requestedCentAmount: 5025, stripeAmount: 50, sequence: 1 }),
+        );
+      });
+
+      test('R-234: a capture refused for its key with another amount is REJECTED with a warning', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        jest.spyOn(Stripe.prototype.paymentIntents, 'capture').mockRejectedValue(idempotencyMismatch());
+        capturableWith(51, 50);
+
+        const result = await stripePaymentService.capturePayment({
+          payment: mgaPayment([{ type: 'Authorization', state: 'Success' }]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+
+        expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+        expect(Logger.log.warn).toHaveBeenCalledWith(
+          expect.stringContaining('capture was refused'),
+          expect.objectContaining({ requestedCentAmount: 5025, stripeAmount: 50, sequence: 0 }),
+        );
+      });
+
+      test('R-234: a key still in use by another request is not reported as a reused key', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        jest.spyOn(Stripe.prototype.refunds, 'create').mockRejectedValue(
+          new StripeErrors.StripeInvalidRequestError({
+            type: 'invalid_request_error',
+            code: 'idempotency_key_in_use',
+            message: 'There is currently another in-progress request using this Idempotent Key.',
+          }),
+        );
+        chargeWith(101, 0);
+
+        const result = await stripePaymentService.refundPayment({
+          payment: mgaPayment([{ type: 'Charge', state: 'Success' }]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+
+        expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+        expect(Logger.log.warn).not.toHaveBeenCalledWith(
+          expect.stringContaining('check the payment in Stripe'),
+          expect.anything(),
+        );
+      });
+
+      test('R-234 residual (ADR-030): two equal partial captures under one key get Stripe replaying the first', async () => {
+        // KI-051: the first partial never reaches commercetools, so the second has the same sequence and the same
+        // amount → the same key and the same params. Stripe replays the first capture's response; the second reports
+        // APPROVED and captures nothing. Documented in ADR-031 §6 and KI-084.
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const capture = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'capture')
+          .mockResolvedValue(mockStripeCapturePaymentResult);
+        const payment = mgaPayment([{ type: 'Authorization', state: 'Success' }]);
+
+        capturableWith(0, 101);
+        await stripePaymentService.capturePayment({ payment, amount: { centAmount: 3000, currencyCode: 'MGA' } });
+        capturableWith(30, 71);
+        const second = await stripePaymentService.capturePayment({
+          payment,
+          amount: { centAmount: 3000, currencyCode: 'MGA' },
+        });
+
+        expect(capture.mock.calls[1][1]).toEqual(capture.mock.calls[0][1]);
+        expect((capture.mock.calls[1][2] as Stripe.RequestOptions).idempotencyKey).toBe(
+          (capture.mock.calls[0][2] as Stripe.RequestOptions).idempotencyKey,
+        );
+        expect(second.outcome).toBe(PaymentModificationStatus.APPROVED);
+      });
+
+      test('R-234: a currency that does not round gets no reused-key warning and unchanged refund params', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockRejectedValue(idempotencyMismatch());
+
+        await stripePaymentService.refundPayment({
+          payment: paymentIn('ISK', 50000, [{ type: 'Charge', state: 'Success' }]),
+          amount: { centAmount: 50000, currencyCode: 'ISK' },
+        });
+
+        expect((refund.mock.calls[0][0] as Stripe.RefundCreateParams).metadata).toEqual({
+          ct_payment_id: 'ct-payment-1',
+        });
+        expect(Logger.log.warn).not.toHaveBeenCalledWith(
+          expect.stringContaining('check the payment in Stripe'),
+          expect.anything(),
+        );
+      });
+
+      test('two partial captures of 50.25 send 51 then the 50 still capturable', async () => {
+        setupMockConfig({ stripeEnableMultiOperations: 'true' });
+        const retrieve = jest.spyOn(Stripe.prototype.paymentIntents, 'retrieve');
+        retrieve.mockResolvedValueOnce({
+          ...mockStripeCapturePaymentResult,
+          amount_received: 0,
+          amount_capturable: 101,
+        } as Stripe.Response<Stripe.PaymentIntent>);
+        retrieve.mockResolvedValueOnce({
+          ...mockStripeCapturePaymentResult,
+          amount_received: 51,
+          amount_capturable: 50,
+        } as Stripe.Response<Stripe.PaymentIntent>);
+        const capture = jest
+          .spyOn(Stripe.prototype.paymentIntents, 'capture')
+          .mockResolvedValue(mockStripeCapturePaymentResult);
+
+        await stripePaymentService.capturePayment({
+          payment: mgaPayment([{ type: 'Authorization', state: 'Success' }]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+        await stripePaymentService.capturePayment({
+          payment: mgaPayment([
+            { type: 'Authorization', state: 'Success' },
+            { type: 'Charge', state: 'Success' },
+          ]),
+          amount: { centAmount: 5025, currencyCode: 'MGA' },
+        });
+
+        expect((capture.mock.calls[0][1] as Stripe.PaymentIntentCaptureParams).amount_to_capture).toBe(51);
+        expect((capture.mock.calls[1][1] as Stripe.PaymentIntentCaptureParams).amount_to_capture).toBe(50);
+      });
+    });
+
+    test('a refund is rejected when neither the request nor the payment names a currency', async () => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+      const result = await stripePaymentService.refundPayment({
+        payment: paymentIn('', 1000, [{ type: 'Charge', state: 'Success' }]),
+        amount: { centAmount: 1000, currencyCode: '' },
+      });
+
+      expect(result.outcome).toBe(PaymentModificationStatus.REJECTED);
+      expect(refund).not.toHaveBeenCalled();
+    });
+
+    test('the currency comparison ignores case: a refund on an ISK payment naming "isk" goes through', async () => {
+      setupMockConfig({ stripeEnableMultiOperations: 'true' });
+      const refund = jest.spyOn(Stripe.prototype.refunds, 'create').mockResolvedValue(mockStripeCreateRefundResult);
+
+      await stripePaymentService.refundPayment({
+        payment: paymentIn('ISK', 50000, [{ type: 'Charge', state: 'Success' }]),
+        amount: { centAmount: 50000, currencyCode: 'isk' },
+      });
+
+      expect((refund.mock.calls[0][0] as Stripe.RefundCreateParams).amount).toBe(5000000);
+    });
+  });
+
+  describe('/confirmPayments gate', () => {
+    const arrangeGate = (piAmount: number) => {
+      const isk = money(50000, 'ISK', 0);
+      // A Payment this connector created (SB3-283: with multi-account off it must be, and its PaymentIntent's cart_id
+      // must name the cart).
+      const payment = {
+        ...mockGetPaymentResult,
+        interfaceId: 'paymentId',
+        amountPlanned: isk,
+        paymentMethodInfo: { ...mockGetPaymentResult.paymentMethodInfo, paymentInterface: 'stripe' },
+        createdBy: { clientId: Config.getConfig().clientId },
+      };
+      const cart = { ...mockGetCartResult(), totalPrice: isk, taxedPrice: undefined } as Cart;
+      jest.spyOn(DefaultCartService.prototype, 'getCart').mockResolvedValue(cart);
+      jest.spyOn(DefaultPaymentService.prototype, 'getPayment').mockResolvedValue(payment);
+      jest.spyOn(CartClient, 'freezeCart').mockResolvedValue(mockGetCartResult());
+      jest.spyOn(DefaultPaymentService.prototype, 'updatePayment').mockResolvedValue(mockGetPaymentResult);
+      jest.spyOn(Stripe.prototype.paymentIntents, 'retrieve').mockResolvedValue({
+        ...mockStripeRetrievePaymentResult,
+        status: 'succeeded',
+        amount: piAmount,
+        currency: 'isk',
+        metadata: { ...mockStripeRetrievePaymentResult.metadata, cart_id: cart.id },
+      } as Stripe.Response<Stripe.PaymentIntent>);
+    };
+
+    test('approves a 50,000 ISK cart paid with a 5,000,000 PaymentIntent', async () => {
+      arrangeGate(5000000);
+
+      await expect(
+        stripePaymentService.updatePaymentIntentStripeSuccessful('paymentId', 'paymentReference'),
+      ).resolves.toBe(PaymentModificationStatus.APPROVED);
+    });
+
+    test('rejects a 50,000 ISK cart paid with the pre-fix 50,000 PaymentIntent', async () => {
+      arrangeGate(50000);
+
+      await expect(
+        stripePaymentService.updatePaymentIntentStripeSuccessful('paymentId', 'paymentReference'),
+      ).rejects.toThrow('amount/currency mismatch');
+    });
+  });
+
+  describe('Elements cartInfo', () => {
+    test('the amount handed to Elements for a 50,000 ISK cart is 5,000,000', async () => {
+      jest.spyOn(CartClient, 'getCartExpanded').mockResolvedValue(mockGetCartResult());
+      jest.spyOn(DefaultCartService.prototype, 'getPaymentAmount').mockResolvedValue(money(50000, 'ISK', 0));
+      jest.spyOn(StripeSubscriptionService.prototype, 'getPaymentMode').mockReturnValue('payment');
+      jest.spyOn(Config, 'getConfig').mockReturnValue({
+        stripeCaptureMethod: 'automatic',
+        stripeSavedPaymentMethodConfig: {},
+        stripeLayout: '{"type":"tabs","defaultCollapsed":false}',
+        stripeCollectBillingAddress: 'auto',
+        stripePaymentFlow: 'deferred',
+      } as ReturnType<typeof Config.getConfig>);
+
+      const result = await stripePaymentService.initializeCartPayment('paymentElement');
+
+      expect(result.cartInfo).toEqual(expect.objectContaining({ amount: 5000000, currency: 'ISK' }));
     });
   });
 });

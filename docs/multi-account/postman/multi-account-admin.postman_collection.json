@@ -1,0 +1,1145 @@
+{
+  "info": {
+    "name": "commercetools Stripe Composable connector — multiple Stripe accounts",
+    "description": "Configures **multiple Stripe accounts** for the Stripe composable connector through its admin endpoint\n(`/admin/configuration`): credential sets, the store → Stripe account assignment, and per-store and per-country\npayment settings. It follows `docs/multi-account/quick-start.md` of the connector's repository: run the folders\nin order. How to import and use it: `docs/multi-account/postman/README.md`.\n\n## Before you start\n\n- The connector is deployed with `STRIPE_MULTI_ACCOUNT_ENABLED=true` and `STRIPE_CREDENTIALS_MASTER_KEY` set.\n  With the switch off, every request here answers 404.\n- A commercetools API client of this project holding `manage_project:{projectKey}`. **Never the connector's own\n  client.**\n- Import the environment template next to this file (`multi-account-admin.template.postman_environment.json`),\n  fill it (below), and select it. **Keep every value on your computer:** in Postman 12 leave the *Shared value*\n  column empty and never share a value; in Postman 11 and earlier, and in the VS Code extension, type values in\n  *Current value*, never in *Initial value*. Shared and initial values sync to Postman's cloud and the workspace\n  (`docs/multi-account/postman/README.md`, *Fill these first*). **Never commit or share a filled environment:** it\n  holds Stripe secret keys.\n\n## Fill these first\n\n| Variable | Used by | What to put |\n| --- | --- | --- |\n| `processorUrl` | every folder | The processor's URL, from the deployment in Merchant Center, with no trailing slash |\n| `ctpAuthUrl` | every folder | Your region's commercetools auth URL, for example `https://auth.europe-west1.gcp.commercetools.com` |\n| `ctpApiUrl` | 04, 06 | Your region's commercetools API URL, for example `https://api.europe-west1.gcp.commercetools.com`: used to read your stores |\n| `projectKey` | every folder | The commercetools project key |\n| `ctAdminClientId`, `ctAdminClientSecret` | every folder | The admin API client (`manage_project:{projectKey}`). Secret |\n| `standaloneSetRef` | 02 | A name for the standalone account's credential set: lowercase letters, digits, hyphens, at most 50 characters |\n| `standaloneAccountId` | 02 | The standalone Stripe account's id, `acct_…` |\n| `standaloneSecretKey` | 02 | Its secret key, `sk_…` or a restricted `rk_…`. Secret |\n| `standalonePublishableKey` | 02 | Its publishable key, `pk_…` (test with test, live with live) |\n| `connectPlatformSetRef` | 03 | A name for the Connect platform's credential set |\n| `connectPlatformAccountId` | 03 | The platform account's id, `acct_…` |\n| `connectPlatformSecretKey` | 03 | The platform's secret key. Secret |\n| `connectPlatformPublishableKey` | 03 | The platform's publishable key |\n| `connectedAccountId1`, `connectedAccountId2` | 03 | Connected accounts of that platform, `acct_…`. Add or remove lines in the bodies for more or fewer |\n| `rotateSetRef` | 07 | The ref of the set to rotate |\n| `newSecretKey`, `newWebhookSigningSecret` | 07 | The new values. Secret |\n\nFill only the variables of the folders you use. To add a second standalone account, change the `standalone…`\nvariables and run folder 02 again. The variables hold one set at a time, so folders 04 and 05 take set refs,\naccount ids and store keys **written out in the body**, not variables.\n\n## How it works\n\n- **The token is automatic.** Before each request, the collection gets a token for the admin client\n  (`manage_project:{{projectKey}}`) and keeps it until shortly before it expires. There is no token folder.\n- **The token is cached in the environment's local value** (*current value* in Postman 11 and earlier;\n  `adminToken`, `adminTokenFor`, `adminTokenExpiresAt`, all typed secret), never in the collection, so exporting\n  or sharing the collection never carries it. Never share those values; to export or share the environment, export\n  it **without its local (current) values**, so it does not carry them either. Select\n  the environment before sending: without one, the requests refuse to run.\n- **`Preview — … (writes nothing)`** shows what would change. **`Apply — … (writes)`** writes it. Read the\n  preview before sending the apply. Rotations (folder 07) have no preview.\n- **Every request prints a readable result** in the Postman console and the Test Results tab: ✅ for what\n  happened, ❌ with the error code, each refused field and what to do next.\n- **Responses never contain a secret:** keys show their last 4 characters.\n- **An apply only adds or changes.** Nothing absent from a request is removed, and a store cannot be removed\n  from the assignment in this release.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{adminToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Gets a token for the admin API client (client credentials, scope manage_project:{projectKey}) and keeps it",
+          "// in the selected environment's current value (secret-typed variables adminToken, adminTokenFor,",
+          "// adminTokenExpiresAt) until five minutes before it expires. Never in collection variables: those travel with an",
+          "// exported or shared collection. Nothing to do by hand.",
+          "if (!pm.environment.name) {",
+          "  throw new Error('Select the environment first: the admin token is kept in it, never in the collection.');",
+          "}",
+          "const required = ['processorUrl', 'ctpAuthUrl', 'projectKey', 'ctAdminClientId', 'ctAdminClientSecret'];",
+          "const missing = required.filter((name) => !pm.variables.get(name));",
+          "if (missing.length > 0) {",
+          "  throw new Error('Fill these environment variables first: ' + missing.join(', ') + ' (see the collection description).');",
+          "}",
+          "const projectKey = pm.variables.get('projectKey');",
+          "const scope = 'manage_project:' + projectKey;",
+          "const cachedToken = pm.environment.get('adminToken');",
+          "const cachedFor = pm.environment.get('adminTokenFor');",
+          "const expiresAt = Number(pm.environment.get('adminTokenExpiresAt') || 0);",
+          "const clientId = pm.variables.get('ctAdminClientId');",
+          "const stillValid = cachedToken && cachedFor === clientId + '@' + projectKey && Date.now() < expiresAt - 5 * 60 * 1000;",
+          "if (!stillValid) {",
+          "  pm.environment.set('adminToken', '');",
+          "  const CryptoJS = require('crypto-js');",
+          "  const basic = CryptoJS.enc.Base64.stringify(",
+          "    CryptoJS.enc.Utf8.parse(clientId + ':' + pm.variables.get('ctAdminClientSecret')),",
+          "  );",
+          "  pm.sendRequest(",
+          "    {",
+          "      url: pm.variables.get('ctpAuthUrl').replace(/\\/+$/, '') + '/oauth/token',",
+          "      method: 'POST',",
+          "      header: [",
+          "        { key: 'Authorization', value: 'Basic ' + basic },",
+          "        { key: 'Content-Type', value: 'application/x-www-form-urlencoded' },",
+          "      ],",
+          "      body: {",
+          "        mode: 'urlencoded',",
+          "        urlencoded: [",
+          "          { key: 'grant_type', value: 'client_credentials' },",
+          "          { key: 'scope', value: scope },",
+          "        ],",
+          "      },",
+          "    },",
+          "    (error, response) => {",
+          "      if (error) {",
+          "        console.error('❌ The token request did not reach commercetools: ' + error.message + '. Check ctpAuthUrl.');",
+          "        return;",
+          "      }",
+          "      if (response.code !== 200) {",
+          "        console.error(",
+          "          '❌ commercetools refused the admin client (' + response.code + '). Check ctAdminClientId, ctAdminClientSecret, ' +",
+          "            'ctpAuthUrl (your region) and that the API client holds ' + scope + '.',",
+          "        );",
+          "        return;",
+          "      }",
+          "      const token = response.json();",
+          "      if (!String(token.scope || '').split(' ').includes(scope)) {",
+          "        console.error('❌ The token does not hold ' + scope + '. Give the admin API client that scope.');",
+          "        return;",
+          "      }",
+          "      pm.environment.set('adminToken', token.access_token);",
+          "      pm.environment.set('adminTokenFor', clientId + '@' + projectKey);",
+          "      pm.environment.set('adminTokenExpiresAt', String(Date.now() + Number(token.expires_in || 0) * 1000));",
+          "      console.log('🔑 Admin token issued for project ' + projectKey + '.');",
+          "    },",
+          "  );",
+          "}"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Runs after every request: turns an error answer into one readable line and a hint. Success lines come from",
+          "// each request's own test script.",
+          "const HINTS = {",
+          "  'secret-key-rejected': 'Stripe rejected the secret key: check it is current and belongs to this account.',",
+          "  'secret-key-other-account': 'The secret key belongs to another Stripe account than \"account\".',",
+          "  'secret-key-cannot-read-account': 'A restricted key needs read access to its own account.',",
+          "  'secret-key-cannot-write-webhook-endpoints': 'A restricted key needs Webhook Endpoints: Write.',",
+          "  'connected-account-not-accessible': 'Not connected to this platform, or the key cannot read connected accounts.',",
+          "  'stripe-request-refused': 'Stripe refused the call: check the key and the account ids.',",
+          "  'key-mode-mismatch': 'Test and live keys are mixed: use test keys with test keys, live with live.',",
+          "  'account-is-default': 'This is the default account (STRIPE_SECRET_KEY): it cannot be in a credential set.',",
+          "  'platform-own-account-not-routable': \"Assign the store to a connected account, not to the platform's own account.\",",
+          "  'account-mismatch': \"A store of a standalone set must use that set's own account.\",",
+          "  'account-not-in-set': 'The account is not one of this set\\'s accounts.',",
+          "  'account-owned-by-set': 'Another credential set already owns this account: one account, one set.',",
+          "  'account-listed-by-another-set': 'Another platform set already lists this account: one account, one set.',",
+          "  'own-account-listed': \"A platform set does not list its own account under connectedAccounts.\",",
+          "  'account-in-several-sets': 'Two sets claim this account (docs/multi-account/operations.md, Uncommon situations).',",
+          "  'account-change-unsupported': \"A set's Stripe account cannot change: use a new ref for the other account.\",",
+          "  'mode-change-unsupported': \"A set's kind (mode) cannot change: use a new ref.\",",
+          "  'set-unavailable': 'That credential set does not exist or does not verify: load it first (folders 02 and 03).',",
+          "  'standalone-set': 'A standalone set has no connectedAccounts: remove the field.',",
+          "  'invalid-set-ref': 'A ref uses lowercase letters, digits and inner hyphens, at most 50 characters.',",
+          "  'invalid-store-key': 'A store key is 2 to 256 letters, digits, hyphens or underscores.',",
+          "  'invalid-country': 'A country key is two capital letters, for example DE.',",
+          "  'invalid-format': 'The value has the wrong format (acct_…, pk_…, sk_… or rk_…, whsec_…). An empty variable reads as \"\".',",
+          "  'invalid-value': 'The value is not one of the accepted ones.',",
+          "  'unknown-field': 'This field is not accepted here: check its spelling.',",
+          "  'ignored-field': 'This setting is not accepted in the rules document.',",
+          "  'conflicting-fields': 'setupFutureUsage cannot be combined with flowType pi_first.',",
+          "  'not-allowed-on-rotation': 'A rotation never carries replaceUnverified.',",
+          "  missing: 'The document was deleted while the connector is still using its previous version.',",
+          "  unsigned: 'The document is not signed: an interrupted write, or created by hand.',",
+          "  mismatch: 'The document was edited or restored by hand: it never verifies again.',",
+          "  'unknown-key': 'The document was signed with a master key that is no longer configured.',",
+          "};",
+          "const NEXT = {",
+          "  InvalidConfiguration: 'Fix each field listed above. Nothing was written.',",
+          "  SetNotFound: 'Check the ref with folder 00. Nothing was written.',",
+          "  ConfigurationConflict: 'Someone else wrote first and nothing was written for that document: read the configuration again (folder 00) and resend.',",
+          "  'ConfigurationConflict/account-in-several-sets':",
+          "    'Do NOT resend. The set document WAS written and stays, and another set now claims the same account, so every store assigned to that account is refused until one set drops it. Find both sets in folder 00 and contact the team that operates the connector, or its support (docs/multi-account/operations.md, Uncommon situations); do not edit the configuration documents yourself. In an apply, the rules and the assignment of this request were not written.',",
+          "  DocumentUnverified: 'Resend the COMPLETE request with \"replaceUnverified\": true. The document is rebuilt from your request only.',",
+          "  DocumentMissing: 'Resend the COMPLETE document with \"replaceUnverified\": true (all stores, or all rules, or the whole set).',",
+          "  StripeUnavailable: 'Stripe could not be reached: try again. Nothing was written.',",
+          "  DefaultAccountUnreadable: 'The default account could not be read: try again, and check STRIPE_SECRET_KEY.',",
+          "  ConfigurationUnreadable: 'commercetools could not be read or written: try again.',",
+          "};",
+          "const status = pm.response.code;",
+          "if (status === 401 || status === 403) {",
+          "  pm.environment.set('adminToken', '');",
+          "}",
+          "if (status !== 200) {",
+          "  let answer = {};",
+          "  try {",
+          "    answer = pm.response.json();",
+          "  } catch (e) {",
+          "    answer = {};",
+          "  }",
+          "  const first = (answer.errors && answer.errors[0]) || {};",
+          "  const code = first.code || answer.error || 'HTTP ' + status;",
+          "  const out = ['❌ ' + status + ' ' + code + (first.message ? ': ' + first.message : '')];",
+          "  (first.problems || []).forEach((problem) => {",
+          "    out.push('   • ' + problem.path + ': ' + problem.reason + (HINTS[problem.reason] ? ' → ' + HINTS[problem.reason] : ''));",
+          "  });",
+          "  if (!first.problems && first.reason) {",
+          "    out.push('   • ' + (first.key ? first.key + ': ' : '') + first.reason + (HINTS[first.reason] ? ' → ' + HINTS[first.reason] : ''));",
+          "  }",
+          "  let next = NEXT[first.code + '/' + first.reason] || NEXT[first.code];",
+          "  if (!next && (status === 401 || status === 403)) {",
+          "    next = 'The token is not for this project: check projectKey, ctAdminClientId and ctAdminClientSecret, then send again (a new token is fetched).';",
+          "  }",
+          "  if (!next && status === 404) {",
+          "    next = 'Multiple Stripe accounts is not switched on in this deployment (STRIPE_MULTI_ACCOUNT_ENABLED=true), or processorUrl is wrong.';",
+          "  }",
+          "  out.push('   Next: ' + (next || 'See docs/multi-account/troubleshooting.md.'));",
+          "  console.error(out.join('\\n'));",
+          "  pm.test(out[0], () => {",
+          "    throw new Error(out.slice(1).join(' '));",
+          "  });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "00 · See the current configuration",
+      "description": "Reads every configuration document, whether each one verifies, and what the connector uses right now (`inForce`).\nWrites nothing. Send it\nwhenever you want to know where things stand.\n\n**A good answer** lists your documents with ✓, your credential sets with their webhook endpoints, and\n\"Purchases are not refused globally\".\n\n**Right after switching on**, before folder 01, it shows no documents and *Every new purchase is refused: no valid\nrouting document*. That is expected: send folder 01 now.\n\n**404:** the switch is off in this deployment, or `processorUrl` is wrong. **401/403:** the token is not for this\nproject.",
+      "item": [
+        {
+          "name": "Read — the configuration and what the connector uses now (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const view = pm.response.json();",
+                  "  const docs = view.documents.map((d) => d.key + ' v' + d.version + (d.verified ? ' ✓' : ' ✗ ' + (d.reason || 'does not verify')));",
+                  "  const sets = view.sets.map(",
+                  "    (s) => s.ref + ' (' + s.mode + ', ' + s.account + (s.connectedAccounts.length ? ', ' + s.connectedAccounts.length + ' connected account(s)' : '') +",
+                  "      ', key …' + (s.secretKeyLast4 || '????') + ', endpoint ' + (s.webhookEndpointId || 'none yet') + ')',",
+                  "  );",
+                  "  const stores = Object.keys((view.routing && view.routing.stores) || {});",
+                  "  const out = [",
+                  "    '📄 Documents: ' + (docs.join(', ') || 'none yet'),",
+                  "    '🏦 Credential sets: ' + (sets.join('; ') || 'none yet'),",
+                  "    '🗺️ Stores assigned: ' + (stores.join(', ') || 'none') + '. Unassigned stores pay into the default account: ' + view.inForce.defaultAccountForUnmappedStores,",
+                  "    view.inForce.refuseAll ? '⛔ Every new purchase is refused: ' + view.inForce.refuseAll + '. Right after switching on, send folder 01.' : '✅ Purchases are not refused globally',",
+                  "    ...view.inForce.refusedStores.map((r) => '⛔ Store ' + r.store + ' is refused: ' + r.reason),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  out.forEach((line) => pm.test(line, () => {}));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{processorUrl}}/admin/configuration",
+            "description": "Every stored configuration document, whether it verifies, the credential sets (secrets as their last 4 characters), the assignment, the settings, and `inForce`: what the connector actually uses right now."
+          }
+        }
+      ]
+    },
+    {
+      "name": "01 · Keep every store on the default account (do this first)",
+      "description": "**Send this right after deploying with the switch on.** Until it is applied, every new purchase in every store is\nrefused.\n\nIt writes the store → Stripe account assignment (`routing`) with no store and the default-account option on, so\nevery store keeps paying into the default account (the account of `STRIPE_SECRET_KEY`) until you assign it. It\nalso writes the per-store and per-country payment settings (`rules`).\n\n**What to fill:** if you used `STRIPE_PAYMENT_BEHAVIOR_RULES`, put its rules in `\"rules\"` (`{\"stores\": {…},\n\"countries\": {…}}`, see folder 05); with the switch on that variable is ignored. Otherwise leave `{}`.\n\n**A good answer:** the apply prints *Written: rules v…, routing v…*, and folder 00 then shows no global refusal.",
+      "item": [
+        {
+          "name": "Preview — keep every store on the default account (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Preview OK — nothing was written. This is what the Apply would do:',",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(true));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: send «Apply — keep every store on the default account (writes)» in this folder. Nothing is done until you do.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"defaultAccountForUnmappedStores\": true,\n  \"rules\": {},\n  \"preview\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Shows the documents the apply would create. Expect `documentsCreated` to list `rules` and `routing` the first time."
+          }
+        },
+        {
+          "name": "Apply — keep every store on the default account (writes)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Written: ' + (result.written || []).map((w) => w.key + ' v' + w.version).join(', '),",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(false));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: shoppers can pay again, on the default account. Add your Stripe accounts: folder 02 (standalone) or 03 (Connect platform).\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"defaultAccountForUnmappedStores\": true,\n  \"rules\": {},\n  \"preview\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Writes the assignment with the default-account option on, and the settings. Same body as the preview with `\"preview\": false`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 · Add a standalone Stripe account",
+      "description": "Adds one **standalone Stripe account** (also called a direct account): a Stripe account of its own with its own\nAPI keys, no Connect platform. API value `\"mode\": \"standalone\"`.\n\nThe connector checks with Stripe that the key works and belongs to `standaloneAccountId`, creates the webhook\nendpoint `…/stripe/webhooks/{standaloneSetRef}` in that account, and stores the key and the endpoint's signing\nsecret encrypted. No store pays into the account until you assign one (folder 04).\n\n**What to fill:** the four `standalone…` variables. For another standalone account, change them and send again.\nSet `capabilities.multiOperations` to `true` only if this account uses multicapture and multirefund (it must also\nbe enabled in its Stripe Dashboard, and partial captures need manual capture); a reload that omits it keeps the\nstored value.\n\n**A good answer:** *Set … loaded (standalone, acct_…, key …1234), webhook endpoint we_… created*.\n\n**Usual errors:** `account-is-default` (it is the default account; it needs no set), `key-mode-mismatch` (test\nand live keys mixed), `secret-key-other-account`, `secret-key-cannot-write-webhook-endpoints` (a restricted key\nlacks a permission). `pending-deploy` instead of `created`: deploy again and the endpoint is created.",
+      "item": [
+        {
+          "name": "Preview — load the standalone account's credential set (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const c = pm.response.json().changes;",
+                  "  const endpoint = {",
+                  "    'would-create': 'the webhook endpoint would be created',",
+                  "    'would-update': 'the webhook endpoint would be updated',",
+                  "    'pending-deploy': 'no service URL yet: the endpoint would be created at the next deploy',",
+                  "    'not-updated': 'no service URL: the endpoint would not be updated',",
+                  "  }[c.webhookEndpoint] || c.webhookEndpoint;",
+                  "  const out = [",
+                  "    '✅ Preview OK — nothing was written. Stripe accepted the key and the accounts.',",
+                  "    '🏦 ' + c.operation + ' ' + c.ref + (c.added ? ', ' + c.added + ' connected account(s) added' : '') + '; ' + endpoint,",
+                  "    ...(c.removedFromList ? ['⚠️ ' + c.removedFromList + ' connected account(s) would leave the list; stores on them: ' + (c.storesRoutedToRemoved || []).join(', ')] : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(pm.response.json().preview).to.eql(true));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: send «Apply — load the standalone account's credential set (writes)» in this folder. Nothing is loaded until you do.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"standalone\",\n  \"account\": \"{{standaloneAccountId}}\",\n  \"secretKey\": \"{{standaloneSecretKey}}\",\n  \"publishableKey\": \"{{standalonePublishableKey}}\",\n  \"capabilities\": {\n    \"multiOperations\": false\n  },\n  \"preview\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{standaloneSetRef}}",
+            "description": "Checks the key and the account with Stripe and says what the load would do. Nothing is written and no webhook endpoint is created."
+          }
+        },
+        {
+          "name": "Apply — load the standalone account's credential set (writes)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const set = result.set;",
+                  "  const endpoint = result.webhookEndpoint;",
+                  "  const out = [",
+                  "    '✅ Set ' + set.ref + ' loaded (' + set.mode + ', ' + set.account + ', key …' + set.secretKeyLast4 + '), webhook endpoint ' + (endpoint.id || '(none)') + ' ' + endpoint.status,",
+                  "    ...(set.connectedAccounts.length ? ['🔗 Connected accounts: ' + set.connectedAccounts.join(', ')] : []),",
+                  "    ...(endpoint.status === 'pending-deploy' ? ['⚠️ No webhook endpoint yet: the deployment had no service URL. Deploy again; post-deploy creates it.'] : []),",
+                  "    ...(endpoint.status === 'created' ? ['👉 Check it in this account\\'s Stripe Dashboard: Developers → Webhooks → …/stripe/webhooks/' + set.ref] : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(false));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: another standalone account? Change the standalone… variables and run this folder again. Otherwise folder 03 for a Connect platform, or folder 04 to assign stores.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"standalone\",\n  \"account\": \"{{standaloneAccountId}}\",\n  \"secretKey\": \"{{standaloneSecretKey}}\",\n  \"publishableKey\": \"{{standalonePublishableKey}}\",\n  \"capabilities\": {\n    \"multiOperations\": false\n  },\n  \"preview\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{standaloneSetRef}}",
+            "description": "Stores the set encrypted and creates its webhook endpoint in that Stripe account. Sending it again reloads the set (same account and mode only)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 · Add a Stripe Connect platform and its connected accounts",
+      "description": "Adds one **Stripe Connect platform** and the **connected accounts** it charges for with **direct charges**: each\npayment is made on the connected account, with the platform's key. API value `\"mode\": \"platform\"`.\n\nThe connector checks that the key belongs to the platform and can reach every listed connected account, then\ncreates one Connect webhook endpoint `…/stripe/webhooks/{connectPlatformSetRef}` in the platform account: it\nreceives the connected accounts' events.\n\n**What to fill:** the `connectPlatform…` variables, and the connected accounts in `connectedAccounts` (edit the\nlist in both bodies: one line per account). A store can later be assigned only to a connected account, never to\nthe platform's own account. Each connected account must be able to take card payments itself (`card_payments`);\nthe connector does not check it. `capabilities.multiOperations` applies to every account of this set.\n\n**A good answer:** *Set … loaded (platform, acct_…, key …1234), webhook endpoint we_… created* and the list of\nconnected accounts.\n\n**Usual errors:** `connected-account-not-accessible` (not connected to this platform, or the key cannot read\nconnected accounts), `invalid-format` on `connectedAccounts[1]` (an empty variable: remove that line),\n`account-listed-by-another-set`.",
+      "item": [
+        {
+          "name": "Preview — load the platform's credential set (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const c = pm.response.json().changes;",
+                  "  const endpoint = {",
+                  "    'would-create': 'the webhook endpoint would be created',",
+                  "    'would-update': 'the webhook endpoint would be updated',",
+                  "    'pending-deploy': 'no service URL yet: the endpoint would be created at the next deploy',",
+                  "    'not-updated': 'no service URL: the endpoint would not be updated',",
+                  "  }[c.webhookEndpoint] || c.webhookEndpoint;",
+                  "  const out = [",
+                  "    '✅ Preview OK — nothing was written. Stripe accepted the key and the accounts.',",
+                  "    '🏦 ' + c.operation + ' ' + c.ref + (c.added ? ', ' + c.added + ' connected account(s) added' : '') + '; ' + endpoint,",
+                  "    ...(c.removedFromList ? ['⚠️ ' + c.removedFromList + ' connected account(s) would leave the list; stores on them: ' + (c.storesRoutedToRemoved || []).join(', ')] : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(pm.response.json().preview).to.eql(true));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: send «Apply — load the platform's credential set (writes)» in this folder. Nothing is loaded until you do.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"platform\",\n  \"account\": \"{{connectPlatformAccountId}}\",\n  \"secretKey\": \"{{connectPlatformSecretKey}}\",\n  \"publishableKey\": \"{{connectPlatformPublishableKey}}\",\n  \"connectedAccounts\": [\n    \"{{connectedAccountId1}}\",\n    \"{{connectedAccountId2}}\"\n  ],\n  \"capabilities\": {\n    \"multiOperations\": false\n  },\n  \"preview\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{connectPlatformSetRef}}",
+            "description": "Checks the key and every listed connected account with Stripe and says what the load would do. Nothing is written."
+          }
+        },
+        {
+          "name": "Apply — load the platform's credential set (writes)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const set = result.set;",
+                  "  const endpoint = result.webhookEndpoint;",
+                  "  const out = [",
+                  "    '✅ Set ' + set.ref + ' loaded (' + set.mode + ', ' + set.account + ', key …' + set.secretKeyLast4 + '), webhook endpoint ' + (endpoint.id || '(none)') + ' ' + endpoint.status,",
+                  "    ...(set.connectedAccounts.length ? ['🔗 Connected accounts: ' + set.connectedAccounts.join(', ')] : []),",
+                  "    ...(endpoint.status === 'pending-deploy' ? ['⚠️ No webhook endpoint yet: the deployment had no service URL. Deploy again; post-deploy creates it.'] : []),",
+                  "    ...(endpoint.status === 'created' ? ['👉 Check it in this account\\'s Stripe Dashboard: Developers → Webhooks → …/stripe/webhooks/' + set.ref] : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(false));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: folder 04, to assign stores to these accounts.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mode\": \"platform\",\n  \"account\": \"{{connectPlatformAccountId}}\",\n  \"secretKey\": \"{{connectPlatformSecretKey}}\",\n  \"publishableKey\": \"{{connectPlatformPublishableKey}}\",\n  \"connectedAccounts\": [\n    \"{{connectedAccountId1}}\",\n    \"{{connectedAccountId2}}\"\n  ],\n  \"capabilities\": {\n    \"multiOperations\": false\n  },\n  \"preview\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{connectPlatformSetRef}}",
+            "description": "Stores the set encrypted and creates its Connect webhook endpoint in the platform account. A reload adds the connected accounts it lists; it never removes one."
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 · Assign stores to Stripe accounts",
+      "description": "Assigns stores to Stripe accounts: the store → Stripe account assignment (`routing`).\n\n> **Assign carefully: a store cannot be removed from the assignment in this release, and can never go back to\n> the default account.** You can move it to another account later, not take it out. The requests refuse to send\n> while a `your-…` or `acct_your…` placeholder is left in the body.\n\n**The body's shape:**\n\n```\n\"stores\": {\n  \"<commercetools store key>\": { \"set\": \"<credential set ref>\", \"account\": \"<Stripe account id>\" }\n}\n```\n\n- **Write every value out:** the store key, the set's ref and the account id. The environment variables hold only\n  the last set you loaded.\n- **One line per store, every store listed.** There are no prefixes or wildcards. A store key is 2 to 256\n  letters, digits, `-` or `_`, exactly as in commercetools.\n- For a **standalone** set, `account` is the set's own account.\n- For a **platform** set, `account` is one of its connected accounts. One it does not list yet is added to the\n  list, after Stripe confirms it is connected to that platform.\n- **Leave out every store that should stay on the default account**, and keep\n  `\"defaultAccountForUnmappedStores\": true`. With `false`, every store not assigned is refused. Omitting the\n  field leaves it unchanged.\n- A request is at most 1 MiB: split a very long list over several applies; each adds to the previous ones.\n- A store's new account applies to **new carts only**: a cart that already has a payment keeps its account.\n\n**Before the Apply:** compare the preview's *Stores added* with your list of stores, line by line. With\n`ctpApiUrl` filled, the preview also warns about any store key that does not exist in commercetools.\n\n**A good answer:** the preview lists your stores under *Stores added*, the apply prints *Written: routing v…*,\nfolder 00 shows no refused store, and folder 06 → *stores not in the assignment* lists only stores you meant to\nkeep on the default account.\n\n**Usual errors:** `platform-own-account-not-routable`, `account-mismatch`, `set-unavailable` (load the set\nfirst), `account-owned-by-set`.",
+      "item": [
+        {
+          "name": "Preview — assign stores to Stripe accounts (writes nothing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const raw = pm.variables.replaceIn(pm.request.body ? pm.request.body.raw : '');",
+                  "const left = raw.match(/your-[A-Za-z0-9_-]*|acct_your[A-Za-z0-9]*|YOUR_[A-Z_]*/g);",
+                  "if (left) {",
+                  "  throw new Error('Replace or delete every placeholder before sending (' + [...new Set(left)].join(', ') + '). A store, or a rule, cannot be removed once applied.');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Preview OK — nothing was written. This is what the Apply would do:',",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(true));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "const nextLine = (ok) =>",
+                  "  ok ? \"👉 Next: compare «Stores added» above with your list of stores, then send «Apply — assign stores to Stripe accounts (writes)» in this folder. Nothing is assigned until you do.\" : '👉 Next: fix the store keys above in the body and send this Preview again.';",
+                  "const printNext = (ok) => {",
+                  "  console.log(nextLine(ok));",
+                  "  pm.test(nextLine(ok), () => {});",
+                  "};",
+                  "if (pm.response.code === 200 && !pm.variables.get('ctpApiUrl')) {",
+                  "  printNext(true);",
+                  "}",
+                  "if (pm.response.code === 200 && pm.variables.get('ctpApiUrl')) {",
+                  "  let requested = [];",
+                  "  try {",
+                  "    requested = Object.keys(JSON.parse(pm.variables.replaceIn(pm.request.body.raw)).stores || {});",
+                  "  } catch (e) {",
+                  "    requested = [];",
+                  "  }",
+                  "  pm.sendRequest(",
+                  "    {",
+                  "      url: pm.variables.get('ctpApiUrl').replace(/\\/+$/, '') + '/' + pm.variables.get('projectKey') + '/stores?limit=500',",
+                  "      method: 'GET',",
+                  "      header: [{ key: 'Authorization', value: 'Bearer ' + pm.environment.get('adminToken') }],",
+                  "    },",
+                  "    (error, response) => {",
+                  "      if (error || response.code !== 200) {",
+                  "        console.warn('ℹ️ Could not read your commercetools stores to check the keys (check ctpApiUrl).');",
+                  "        printNext(true);",
+                  "        return;",
+                  "      }",
+                  "      const existing = response.json().results.map((s) => s.key);",
+                  "      const unknown = requested.filter((key) => !existing.includes(key));",
+                  "      const line = unknown.length",
+                  "        ? '⚠️ Not a commercetools store key: ' + unknown.join(', ') + '. Fix it before the Apply: an entry cannot be removed.'",
+                  "        : '✅ Every store key of this request exists in commercetools (' + requested.length + ')';",
+                  "      console.log(line);",
+                  "      pm.test(line, () => pm.expect(unknown).to.be.empty);",
+                  "      printNext(unknown.length === 0);",
+                  "    },",
+                  "  );",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"preview\": true,\n  \"defaultAccountForUnmappedStores\": true,\n  \"stores\": {\n    \"your-store-key-a\": {\n      \"set\": \"your-standalone-set-ref\",\n      \"account\": \"acct_yourStandaloneAccountId\"\n    },\n    \"your-store-key-b\": {\n      \"set\": \"your-standalone-set-ref\",\n      \"account\": \"acct_yourStandaloneAccountId\"\n    },\n    \"your-store-key-c\": {\n      \"set\": \"your-platform-set-ref\",\n      \"account\": \"acct_yourConnectedAccountId\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Edit `stores` first (see the folder description). Shows each store that would be added or changed, and any connected account that would be added to a platform set. With `ctpApiUrl` filled, it also warns about every store key that does not exist in commercetools."
+          }
+        },
+        {
+          "name": "Apply — assign stores to Stripe accounts (writes)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const raw = pm.variables.replaceIn(pm.request.body ? pm.request.body.raw : '');",
+                  "const left = raw.match(/your-[A-Za-z0-9_-]*|acct_your[A-Za-z0-9]*|YOUR_[A-Z_]*/g);",
+                  "if (left) {",
+                  "  throw new Error('Replace or delete every placeholder before sending (' + [...new Set(left)].join(', ') + '). A store, or a rule, cannot be removed once applied.');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Written: ' + (result.written || []).map((w) => w.key + ' v' + w.version).join(', '),",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(false));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: folder 05 if some stores or countries need their own payment settings; otherwise folder 06, to check everything.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"preview\": false,\n  \"defaultAccountForUnmappedStores\": true,\n  \"stores\": {\n    \"your-store-key-a\": {\n      \"set\": \"your-standalone-set-ref\",\n      \"account\": \"acct_yourStandaloneAccountId\"\n    },\n    \"your-store-key-b\": {\n      \"set\": \"your-standalone-set-ref\",\n      \"account\": \"acct_yourStandaloneAccountId\"\n    },\n    \"your-store-key-c\": {\n      \"set\": \"your-platform-set-ref\",\n      \"account\": \"acct_yourConnectedAccountId\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Writes the assignment. **A store cannot be removed afterwards.** Use the same `stores` as the preview you checked."
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 · Per-store and per-country payment settings (capture method…)",
+      "description": "Per-store and per-country payment settings (`rules`): the exceptions to the deployment's defaults\n(`STRIPE_CAPTURE_METHOD`, `STRIPE_PAYMENT_FLOW`…). The body holds placeholders only: one store rule and one\ncountry rule. **An applied rule cannot be removed: delete from the body every rule you did not write.** The\nrequests refuse to send while a `your-…` or `YOUR_…` placeholder is left.\n\n**The body's shape:**\n\n```\n\"rules\": {\n  \"stores\":    { \"<store key>\": { \"captureMethod\": \"manual\" } },\n  \"countries\": { \"<two capital letters>\": { \"captureMethod\": \"automatic\" } }\n}\n```\n\n| Field | Values |\n| --- | --- |\n| `captureMethod` | `automatic`, `automatic_async`, `manual` |\n| `flowType` | `deferred`, `pi_first` |\n| `setupFutureUsage` | `off_session`, `on_session`, `none` |\n| `euBankTransferCountry` | `DE`, `FR`, `IE`, `NL` |\n\n- **Rules are not per Stripe account.** A country rule applies to every cart of that country in every store, on\n  every account. For one legal entity only (for example manual capture for the US entity), write a store rule\n  for each of its stores.\n- **The country** is the cart's `country`; for `captureMethod` and `setupFutureUsage` only, a cart without one\n  uses its billing country. Where a shopper's choice of country must not change the payment terms, use store\n  rules, not country rules.\n- **A store's rule wins over its country's**, and a field it leaves out takes the deployment's default, never the\n  country's value. An empty store rule `{}` therefore keeps that store on the deployment's defaults, whatever its\n  country's rule.\n- **A rule you apply stays:** it cannot be removed, only changed. To clear one field, resend the rule without it;\n  to neutralise a country rule, send it as `{}`.\n\n**A good answer:** the preview lists your stores and countries under *settings added*, the apply prints\n*Written: rules v…*.\n\n**Usual errors:** `unknown-field`, `invalid-value`, `invalid-country`, `conflicting-fields`\n(`setupFutureUsage` with `flowType: pi_first`). `DocumentMissing`: the rules document was deleted; resend\n**every** store and country rule with `\"replaceUnverified\": true`.",
+      "item": [
+        {
+          "name": "Preview — set the capture method per store and per country (writes nothing)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const raw = pm.variables.replaceIn(pm.request.body ? pm.request.body.raw : '');",
+                  "const left = raw.match(/your-[A-Za-z0-9_-]*|acct_your[A-Za-z0-9]*|YOUR_[A-Z_]*/g);",
+                  "if (left) {",
+                  "  throw new Error('Replace or delete every placeholder before sending (' + [...new Set(left)].join(', ') + '). A store, or a rule, cannot be removed once applied.');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Preview OK — nothing was written. This is what the Apply would do:',",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(true));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: send «Apply — set the capture method per store and per country (writes)» in this folder. Nothing is set until you do.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"preview\": true,\n  \"rules\": {\n    \"stores\": {\n      \"your-store-key-a\": {\n        \"captureMethod\": \"manual\"\n      }\n    },\n    \"countries\": {\n      \"YOUR_COUNTRY_CODE\": {\n        \"captureMethod\": \"automatic\"\n      }\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Edit `rules` first. Shows each store and country rule that would be added or changed."
+          }
+        },
+        {
+          "name": "Apply — set the capture method per store and per country (writes)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const raw = pm.variables.replaceIn(pm.request.body ? pm.request.body.raw : '');",
+                  "const left = raw.match(/your-[A-Za-z0-9_-]*|acct_your[A-Za-z0-9]*|YOUR_[A-Z_]*/g);",
+                  "if (left) {",
+                  "  throw new Error('Replace or delete every placeholder before sending (' + [...new Set(left)].join(', ') + '). A store, or a rule, cannot be removed once applied.');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const c = result.changes;",
+                  "  const list = (values) => (values.length ? values.join(', ') : 'none');",
+                  "  const option = c.routing.defaultAccountForUnmappedStores;",
+                  "  const out = [",
+                  "    '✅ Written: ' + (result.written || []).map((w) => w.key + ' v' + w.version).join(', '),",
+                  "    '🗺️ Stores added: ' + list(c.routing.added) + '; changed: ' + list(c.routing.changed) + '; unchanged: ' + c.routing.unchanged,",
+                  "    '🔁 Default account for unassigned stores: ' + option.before + ' → ' + option.after,",
+                  "    '⚙️ Store settings added: ' + list(c.rules.stores.added) + '; changed: ' + list(c.rules.stores.changed),",
+                  "    '⚙️ Country settings added: ' + list(c.rules.countries.added) + '; changed: ' + list(c.rules.countries.changed),",
+                  "    ...c.sets.map((s) => '➕ ' + s.added + ' connected account(s) added to set ' + s.ref),",
+                  "    ...(c.documentsCreated.length ? ['🆕 Documents created: ' + c.documentsCreated.join(', ')] : []),",
+                  "    ...(option.after === false ? ['⚠️ defaultAccountForUnmappedStores is false: every store not assigned is refused.'] : []),",
+                  "    ...(c.storesLosingRouting && c.storesLosingRouting.length ? ['⚠️ Stores losing their assignment: ' + c.storesLosingRouting.join(', ')] : []),",
+                  "    ...(c.rulesLost && (c.rulesLost.stores.length || c.rulesLost.countries.length)",
+                  "      ? ['⚠️ These rules would be dropped (the rules document is replaced, nothing of it is kept): stores ' + list(c.rulesLost.stores) + '; countries ' + list(c.rulesLost.countries) + '. Add them to the body before the Apply if they should stay.']",
+                  "      : []),",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  pm.test(out[0], () => pm.expect(result.preview).to.eql(false));",
+                  "  out.slice(1).forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: folder 06, to check that everything is in force.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"preview\": false,\n  \"rules\": {\n    \"stores\": {\n      \"your-store-key-a\": {\n        \"captureMethod\": \"manual\"\n      }\n    },\n    \"countries\": {\n      \"YOUR_COUNTRY_CODE\": {\n        \"captureMethod\": \"automatic\"\n      }\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/apply",
+            "description": "Writes the rules. A store or country rule cannot be removed afterwards, only changed."
+          }
+        }
+      ]
+    },
+    {
+      "name": "06 · Check that everything is in force",
+      "description": "Checks that everything is in force. Writes nothing. Each check shows as a test, passed or failed, with what to\ndo when it fails:\n\n- the assignment and the payment settings exist;\n- every document verifies;\n- nothing refuses every purchase, and no store is refused;\n- every credential set has a webhook endpoint;\n- (second request, needs `ctpApiUrl`) which commercetools stores are **not** assigned, and so pay into the\n  default account or are refused, and any assigned key that is not a commercetools store. The connector itself\n  never reads your list of stores, so this is the only place forgotten stores show.\n\nThen check each set's endpoint in its Stripe Dashboard (Developers → Webhooks) and **place one test payment in one\nstore of each Stripe account**: it should show in that account, and its order in commercetools.\n\nAfter every deploy, also check Merchant Center → the deployment's build details for a yellow warning: a failed\npost-deploy step shows only there.",
+      "item": [
+        {
+          "name": "Read — check every document, store and webhook endpoint (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const view = pm.response.json();",
+                  "  const has = (key) => view.documents.some((d) => d.key === key);",
+                  "  pm.test('Assignment (routing) and payment settings (rules) exist → if not, send folder 01', () => {",
+                  "    pm.expect(has('routing') && has('rules'), 'missing routing or rules').to.eql(true);",
+                  "  });",
+                  "  view.documents.forEach((d) => {",
+                  "    pm.test('Document ' + d.key + ' verifies → if not, resend it with \"replaceUnverified\": true', () => {",
+                  "      pm.expect(d.verified, d.key + ': ' + (d.reason || '')).to.eql(true);",
+                  "    });",
+                  "  });",
+                  "  pm.test('No reason refuses every purchase → if one does, see inForce.refuseAll', () => {",
+                  "    pm.expect(view.inForce.refuseAll, String(view.inForce.refuseAll)).to.eql(null);",
+                  "  });",
+                  "  pm.test('No store is refused → if one is, see inForce.refusedStores', () => {",
+                  "    pm.expect(view.inForce.refusedStores.map((r) => r.store + ' (' + r.reason + ')')).to.be.empty;",
+                  "  });",
+                  "  view.sets.forEach((s) => {",
+                  "    pm.test('Set ' + s.ref + ' has a webhook endpoint → if not, deploy again', () => {",
+                  "      pm.expect(s.webhookEndpointId, s.ref).to.be.a('string');",
+                  "    });",
+                  "  });",
+                  "  console.log(",
+                  "    '✅ Checked ' + view.documents.length + ' document(s) and ' + view.sets.length + ' set(s). ' +",
+                  "      'Next: check each endpoint in its Stripe Dashboard and place one test payment per account.',",
+                  "  );",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{processorUrl}}/admin/configuration",
+            "description": "Each check is a test in the Test Results tab. A failed one says what to do."
+          }
+        },
+        {
+          "name": "Read — stores not in the assignment (writes nothing)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const page = pm.response.json();",
+                  "  const existing = page.results.map((s) => s.key);",
+                  "  pm.sendRequest(",
+                  "    {",
+                  "      url: pm.variables.get('processorUrl') + '/admin/configuration',",
+                  "      method: 'GET',",
+                  "      header: [{ key: 'Authorization', value: 'Bearer ' + pm.environment.get('adminToken') }],",
+                  "    },",
+                  "    (error, response) => {",
+                  "      if (error || response.code !== 200) {",
+                  "        const line = '❌ Could not read the configuration from the processor (' + (error ? error.message : response.code) + '): send folder 00 first.';",
+                  "        console.error(line);",
+                  "        pm.test(line, () => { throw new Error(line); });",
+                  "        return;",
+                  "      }",
+                  "      const view = response.json();",
+                  "      const assigned = Object.keys((view.routing && view.routing.stores) || {});",
+                  "      const unassigned = existing.filter((key) => !assigned.includes(key));",
+                  "      const unknown = assigned.filter((key) => !existing.includes(key));",
+                  "      const fate = view.inForce.defaultAccountForUnmappedStores ? 'pay into the DEFAULT account' : 'are REFUSED';",
+                  "      const out = [",
+                  "        '🏪 commercetools stores: ' + existing.length + (page.total > page.results.length ? ' of ' + page.total + ' (only the first 500 are compared)' : '') + '; assigned: ' + (existing.length - unassigned.length),",
+                  "        unassigned.length",
+                  "          ? '👉 Not assigned, these ' + unassigned.length + ' store(s) ' + fate + ': ' + unassigned.join(', ')",
+                  "          : '✅ Every commercetools store is assigned',",
+                  "        ...(unknown.length ? ['⚠️ Assigned keys that are not commercetools stores (typos cannot be removed, but do no harm): ' + unknown.join(', ')] : []),",
+                  "      ];",
+                  "      console.log(out.join('\\n'));",
+                  "      out.forEach((line) => pm.test(line, () => {}));",
+                  "      pm.test('Check: every store listed as not assigned is one you meant to keep ' + (view.inForce.defaultAccountForUnmappedStores ? 'on the default account' : 'refused'), () => {});",
+                  "    },",
+                  "  );",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{ctpApiUrl}}/{{projectKey}}/stores?limit=500",
+            "description": "Reads your commercetools stores (first 500) with the admin token, then the configuration, and lists every store with no assignment entry: those pay into the default account when `defaultAccountForUnmappedStores` is true, and are refused when it is false. Also lists assigned keys that are not commercetools stores. Needs `ctpApiUrl`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "07 · Maintenance: rotate a Stripe secret key or webhook signing secret",
+      "description": "Rotates one credential set's secrets. **No preview:** each request writes. Every running instance uses the new\nvalue within seconds, with no redeploy.\n\n- **Stripe secret key:** create the new key in the Stripe Dashboard, put it in `newSecretKey`, send. The\n  connector checks it belongs to the set's account and can write the set's webhook endpoint. Then expire the old\n  key in Stripe.\n- **Webhook signing secret:** roll the endpoint's secret in the Stripe Dashboard, put the new `whsec_…` in\n  `newWebhookSigningSecret`, send. This is the only way to revoke a leaked one.\n- **Master key rotation:** send both with the set's **current** values, for every set, after putting the new\n  master key first (see `docs/multi-account/security.md`).\n\n**Usual errors:** `SetNotFound` (check `rotateSetRef` in folder 00), `key-mode-mismatch`,\n`secret-key-other-account`, `DocumentUnverified` (the set no longer verifies: reload it in folder 02 or 03 with\n`\"replaceUnverified\": true`).",
+      "item": [
+        {
+          "name": "Apply — rotate a set's Stripe secret key (writes)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const result = pm.response.json();",
+                  "  const endpoint = result.webhookEndpoint || { status: 'not-checked' };",
+                  "  const out = [",
+                  "    '✅ Secret key of set ' + result.set.ref + ' rotated: now …' + result.set.secretKeyLast4,",
+                  "    {",
+                  "      checked: '✅ The new key can write the set\\'s webhook endpoint ' + endpoint.id,",
+                  "      missing: '⚠️ The set\\'s webhook endpoint ' + endpoint.id + ' no longer exists in Stripe: deploy again to recreate it.',",
+                  "      'not-checked': 'ℹ️ The set has no webhook endpoint yet: deploy to create it.',",
+                  "    }[endpoint.status] || endpoint.status,",
+                  "    '👉 Roll (expire) the old key in the Stripe Dashboard once every instance uses the new one (within seconds).',",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  out.forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: expire the old key in the Stripe Dashboard, then send folder 06 to check.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"secretKey\": \"{{newSecretKey}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{rotateSetRef}}/secret-key",
+            "description": "Fill `rotateSetRef` and `newSecretKey`. No preview: this writes."
+          }
+        },
+        {
+          "name": "Apply — rotate a set's webhook signing secret (writes)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const set = pm.response.json().set;",
+                  "  const out = [",
+                  "    '✅ Webhook signing secret of set ' + set.ref + ' rotated: now …' + set.webhookSigningSecretLast4,",
+                  "    '👉 Check the logs: no [STRIPE_WEBHOOK_SECRET_MISSING] or [STRIPE_CONFIG_INVALID] should name ' + set.ref + '.',",
+                  "  ];",
+                  "  console.log(out.join('\\n'));",
+                  "  out.forEach((line) => pm.test(line, () => {}));",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const next = \"👉 Next: send folder 06 to check, and watch the logs for that set.\";",
+                  "  console.log(next);",
+                  "  pm.test(next, () => {});",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"webhookSigningSecret\": \"{{newWebhookSigningSecret}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{processorUrl}}/admin/configuration/sets/{{rotateSetRef}}/webhook-signing-secret",
+            "description": "Roll the secret in the Stripe Dashboard first, then fill `rotateSetRef` and `newWebhookSigningSecret`. No preview: this writes."
+          }
+        }
+      ]
+    }
+  ]
+}

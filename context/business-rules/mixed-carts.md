@@ -22,13 +22,15 @@ A trial does not cover one-time items: they are billed with the first invoice wh
 
 ## Rule 2: Shipping cost is added as a recurring subscription item when present
 
-**What:** If the cart has `shippingInfo`, the shipping cost is converted into a recurring Stripe price with the same interval as the subscription, and added to the subscription's `items` array.
+**What:** If the cart has `shippingInfo`, the shipping cost is converted into a recurring Stripe price and added to the subscription's `items` array.
 
 **Why:** Shipping on a subscription order recurs with each delivery. It must be modeled as a recurring item to appear on every invoice.
 
-**Invariant:** Shipping is added to `items` (recurring), not `add_invoice_items` (one-time). The shipping interval must always match the subscription interval.
+**Invariant:** Shipping is added to `items` (recurring), not `add_invoice_items` (one-time).
 
 **Implementation:** `stripe-subscription.service.ts` → shipping price creation, added to subscription `items`.
+
+There is no one-time shipping: shipping exists only as the second recurring item.
 
 ---
 
@@ -62,7 +64,7 @@ A trial does not cover one-time items: they are billed with the first invoice wh
 
 **Why:** A custom line item is part of what the shopper agreed to pay — `cart.totalPrice` includes it.
 
-**Invariant:** Every positive custom line item appears as exactly one `add_invoice_items` entry `{ unit_amount: totalPrice.centAmount, quantity: 1 }` with no `tax_behavior` (the subscription invoice carries no Stripe Tax, so it stays comparable to `cart.totalPrice`). A **zero-amount** entry is skipped. Three refusals fire in `prepareSubscriptionData()`, **before any Stripe object is created**: a **negative (credit)** custom line item → `Errorx` 400 `NegativeCustomLineItemNotSupported`; a subscription cart whose discount the invoice-wide coupon cannot reproduce — anything but a single cart-total code, or a single percentage line-item code when the subscription is the only billed line → `Errorx` 400 `UnsupportedCartDiscountForSubscription`; and a code of any target on a trial that bills one-time charges or on a prorating anchor → the same 400. The Stripe coupon id is the CT discount code id, with no `applies_to` scoping — coupon identity is owned by `coupon-sync.md`. The promise: a discount the connector cannot reproduce is refused before payment.
+**Invariant:** Every positive custom line item appears as exactly one `add_invoice_items` entry `{ unit_amount: toStripeAmount(totalPrice.centAmount, currency), quantity: 1 }` (Stripe units: ISK/UGX ×100, MGA ÷100) with no `tax_behavior` (the subscription invoice carries no Stripe Tax, so it stays comparable to `cart.totalPrice`). A **zero-amount** entry is skipped. Three refusals fire in `prepareSubscriptionData()`, **before any Stripe object is created**: a **negative (credit)** custom line item → `Errorx` 400 `NegativeCustomLineItemNotSupported`; a subscription cart whose discount the invoice-wide coupon cannot reproduce — anything but a single cart-total code, or a single percentage line-item code when the subscription is the only billed line → `Errorx` 400 `UnsupportedCartDiscountForSubscription`; and a code of any target on a trial that bills one-time charges or on a prorating anchor → the same 400. The Stripe coupon id is the CT discount code id, with no `applies_to` scoping — coupon identity is owned by `coupon-sync.md`. The promise: a discount the connector cannot reproduce is refused before payment.
 
 **Automatic (code-less) promotions:** A merchant who runs automatic promotions should exclude subscription carts in the promotion's cart predicate, e.g. `forAllLineItems(productType.key != "payment-connector-subscription-information")` — the key of this connector's subscription product type, overridable with `CT_PRODUCT_TYPE_SUBSCRIPTION_KEY` (cart predicate functions: docs.commercetools.com/api/projects/predicates).
 

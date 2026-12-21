@@ -1,0 +1,19 @@
+{
+  "preview": true,
+  "defaultAccountForUnmappedStores": false,
+  "stores": {
+    "store-1": { "set": "connect-1", "account": "acct_1ExampleConnected1" },
+    "store-2": { "set": "connect-1", "account": "acct_1ExampleConnected2" },
+    "store-3": { "set": "set-a", "account": "acct_1ExampleStandaloneA" },
+    "store-4": { "set": "set-a", "account": "acct_1ExampleStandaloneA" }
+  },
+  "rules": {
+    "stores": {
+      "store-3": { "captureMethod": "manual" }
+    },
+    "countries": {
+      "DE": { "captureMethod": "automatic", "euBankTransferCountry": "DE" },
+      "MX": { "flowType": "deferred" }
+    }
+  }
+}
