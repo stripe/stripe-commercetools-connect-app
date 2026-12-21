@@ -6,6 +6,8 @@ import { Static, Type } from '@sinclair/typebox';
 export const ConfigResponseSchema = Type.Object({
   environment: Type.String(),
   publishableKey: Type.String(),
+  /** Multi-account mode only: the connected account Stripe.js acts on with a platform's publishable key. Public, like the key. */
+  stripeAccount: Type.Optional(Type.String()),
 });
 
 export type ConfigResponseSchemaDTO = Static<typeof ConfigResponseSchema>;

@@ -892,7 +892,7 @@ describe('stripe-subscription.service.business-logic', () => {
 
       await stripeSubscriptionService.confirmSubscriptionPayment(confirmRequest);
 
-      expect(stripeSubscriptionService.getInvoiceFromSubscription).toHaveBeenCalledWith('sub_123');
+      expect(stripeSubscriptionService.getInvoiceFromSubscription).toHaveBeenCalledWith('sub_123', {});
       expect(stripeSubscriptionService.getCurrentPayment).toHaveBeenCalledWith({
         paymentReference: 'payment_123',
         invoice: mockInvoice,

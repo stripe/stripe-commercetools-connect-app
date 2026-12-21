@@ -2,11 +2,17 @@
 
 This document provides comprehensive information about the enhanced payment processing capabilities, including multiple refunds and multicapture support implemented in the Stripe-Commercetools payment connector.
 
+> **Refunds changed in this version (breaking).** Every refund — one or several on a payment, on any payment method —
+> is recorded as its own `Refund` transaction, keyed by the Stripe refund id (`re_…`), at that refund's own amount, and
+> its state follows the refund: `Pending` while it is on its way, `Success` when Stripe reports it succeeded, `Failure`
+> if it fails. A refund no longer writes a `Chargeback` transaction. Refunds no longer depend on
+> `STRIPE_ENABLE_MULTI_OPERATIONS`, which now controls multicapture only. See "Refund Processing" below.
+
 ## Overview
 
 The connector now supports advanced payment processing scenarios including:
 - **Multiple Partial Captures**: Capture different amounts from the same payment intent multiple times
-- **Accurate Refund Processing**: Fetch refund details directly from Stripe API for precise transaction records
+- **Accurate Refund Processing**: Each refund recorded as its own transaction, with its own id, amount and status
 - **Incremental Capture Tracking**: Track incremental captured amounts using Stripe's event system
 - **Enhanced Webhook Processing**: Dedicated handlers for complex payment scenarios
 
@@ -95,61 +101,27 @@ public async processStripeEventMultipleCaptured(event: Stripe.Event): Promise<vo
 - **Balance Transaction Tracking**: Uses Stripe balance transaction ID as PSP reference
 - **Comprehensive Validation**: Validates that the charge is captured and amount increased
 
-## Enhanced Refund Processing
+## Refund Processing
 
 ### How Refund Processing Works
 
-The enhanced refund processing fetches actual refund details from Stripe API instead of relying solely on webhook event data, providing:
-- **Accurate Refund Amounts**: Uses actual refund amounts from Stripe API
-- **Precise Refund IDs**: Uses actual refund IDs for transaction tracking
-- **Multiple Refund Support**: Handles scenarios with multiple refunds on the same charge
+Refunds are recorded from Stripe's refund events — `refund.created`, `refund.updated` and `refund.failed` — whatever
+`STRIPE_ENABLE_MULTI_OPERATIONS` says. Each of these events names one refund, so:
 
-### Implementation Details
+- **One transaction per refund**: a `Refund` transaction whose `interactionId` is the Stripe refund id (`re_…`).
+  Several partial refunds on one payment are several transactions.
+- **The refund's own amount**: never the running total of everything refunded on the charge.
+- **The refund's real status**: card refunds are usually `Success` at once. Bank transfer and ACH refunds can take
+  days: the transaction reads `Pending` until Stripe reports the refund `succeeded`, and `Failure` if it fails or is
+  canceled. If the customer's bank sends a completed refund back, the transaction moves to `Failure`, and back to
+  `Success` once the refund is paid out again.
+- **Refunds issued in the Stripe Dashboard** are recorded too, through the payment they belong to.
+- **No `Chargeback` transaction** is written for a refund. Disputes are handled in the Stripe Dashboard.
 
-#### Refund Event Handler
+A refund requested through the connector (`refundPayment`) is recorded as soon as Stripe accepts it; the refund events
+then update the same transaction.
 
-The `processStripeEventRefunded()` method processes refund events:
-
-```typescript
-public async processStripeEventRefunded(event: Stripe.Event): Promise<void> {
-  const updateData = this.stripeEventConverter.convert(event);
-  const charge = event.data.object as Stripe.Charge;
-  
-  // Fetch refunds for this charge
-  const refunds = await stripeApi().refunds.list({
-    charge: charge.id,
-    created: {
-      gte: charge.created,
-    },
-    limit: 2,
-  });
-  
-  const refund = refunds.data[0];
-  if (!refund) {
-    log.warn('No refund found for charge', { chargeId: charge.id });
-    return;
-  }
-  
-  // Update the transaction data with refund details
-  updateData.pspReference = refund.id;
-  updateData.transactions.forEach((tx) => {
-    tx.interactionId = refund.id;
-    tx.amount = {
-      centAmount: refund.amount,
-      currencyCode: refund.currency.toUpperCase(),
-    };
-  });
-  
-  // Process each transaction...
-}
-```
-
-#### Key Features
-
-- **API-Based Refund Details**: Fetches actual refund information from Stripe API
-- **Accurate Amount Tracking**: Uses actual refund amounts for precise transaction records
-- **Multiple Refund Support**: Handles scenarios with multiple refunds on the same charge
-- **Comprehensive Logging**: Enhanced logging for refund processing with detailed transaction information
+`charge.refunded` is still received and answered, and writes nothing.
 
 ## Webhook Event Routing
 
@@ -166,15 +138,6 @@ case StripeEvent.CHARGE__UPDATED:
     log.info(`Multi-operations disabled, skipping multicapture: ${event.type}`);
   }
   break;
-
-case StripeEvent.CHARGE__REFUNDED:
-  if (getConfig().stripeEnableMultiOperations) {
-    log.info(`Processing Stripe multirefund event: ${event.type}`);
-    await opts.paymentService.processStripeEventRefunded(event);
-  } else {
-    log.info(`Multi-operations disabled, skipping multirefund: ${event.type}`);
-  }
-  break;
 ```
 
 **Benefits of Conditional Processing**:
@@ -188,7 +151,7 @@ case StripeEvent.CHARGE__REFUNDED:
 #### New Event Types
 
 - **`CHARGE__UPDATED`**: Handles multicapture scenarios with incremental amount tracking
-- **Enhanced `CHARGE__REFUNDED`**: Improved refund processing with API-based details
+- **`REFUND__CREATED` / `REFUND__UPDATED` / `REFUND__FAILED`**: record each refund and its status
 
 #### Event Converter Updates
 
@@ -241,27 +204,27 @@ await this.ctPaymentService.updatePayment({
 
 ## Configuration
 
-### Enabling Multicapture and Multirefund Features
+### Enabling Multicapture
 
-**IMPORTANT**: Multicapture and multirefund features are now **opt-in** and must be explicitly enabled via environment variable configuration. This ensures backward compatibility with Stripe accounts that don't support these advanced features.
+**IMPORTANT**: Multicapture is **opt-in** and must be explicitly enabled via environment variable configuration. This ensures backward compatibility with Stripe accounts that don't support these advanced features.
 
 #### Environment Variable Configuration
 
 Set the following environment variable to enable both features:
 
 ```bash
-# Enable multicapture and multirefund support
+# Enable multicapture support
 STRIPE_ENABLE_MULTI_OPERATIONS=true
 ```
 
 **Default Behavior** (when not set or set to `false`):
 - Multicapture: Disabled - `request_multicapture` is not set on payment intents
-- Multirefund: Disabled - `charge.refunded` webhook events are skipped
+- Refunds: recorded the same way whatever this setting (see "Refund Processing")
 - Standard single-capture payment processing continues to work normally
 
 **When Enabled** (`STRIPE_ENABLE_MULTI_OPERATIONS=true`):
 - Multicapture: Enabled - `request_multicapture: 'if_available'` is set on payment intents
-- Multirefund: Enabled - `charge.refunded` webhook events are processed
+- Refunds: unchanged by this setting (see "Refund Processing")
 - `charge.updated` webhook events are processed for multicapture scenarios
 
 ### Prerequisites
@@ -269,7 +232,7 @@ STRIPE_ENABLE_MULTI_OPERATIONS=true
 Before enabling these features, ensure:
 1. **Stripe Account Support**: Your Stripe account has multicapture enabled
 2. **Manual Capture Mode**: Set `STRIPE_CAPTURE_METHOD=manual` for multicapture to work
-3. **Webhook Configuration**: Webhook endpoint includes `charge.updated` and `charge.refunded` events
+3. **Webhook Configuration**: Webhook endpoint includes `charge.updated` (and, for refunds, `refund.created`, `refund.updated`, `refund.failed`)
 
 ### Capture Method Configuration
 
@@ -295,10 +258,10 @@ The following environment variables are used for multicapture and refund support
 - **`STRIPE_CAPTURE_METHOD`**: Controls capture behavior (set to 'manual' for multicapture support)
 
 **Feature Control Variables:**
-- **`STRIPE_ENABLE_MULTI_OPERATIONS`**: Enable/disable multicapture and multirefund support (default: false)
+- **`STRIPE_ENABLE_MULTI_OPERATIONS`**: Enable/disable multicapture support (default: false); no effect on refunds
   - Values: `true` | `false`
   - When `false` (default): Features are disabled for backward compatibility
-  - When `true`: Enables both multicapture and multirefund features
+  - When `true`: Enables multicapture
   - **NOTE**: Requires multicapture to be enabled in your Stripe account
 
 **Optional Variables:**
@@ -309,17 +272,20 @@ The following environment variables are used for multicapture and refund support
 
 Ensure your Stripe webhook endpoint includes the following events:
 - `charge.updated` - For multicapture support (conditionally processed when `STRIPE_ENABLE_MULTI_OPERATIONS=true`)
-- `charge.refunded` - For refund processing (conditionally processed when `STRIPE_ENABLE_MULTI_OPERATIONS=true`)
+- `refund.created`, `refund.updated`, `refund.failed` - For refund processing (always; required — without them no refund is recorded)
+- `charge.refunded` - Received and answered; writes nothing
 - `payment_intent.succeeded` - For successful payments
 - `payment_intent.canceled` - For canceled payments
 
 **Webhook Event Routing**:
 - When `STRIPE_ENABLE_MULTI_OPERATIONS=false` (default):
   - `charge.updated` events are received but skipped (logged as "Multi-operations disabled, skipping multicapture")
-  - `charge.refunded` events are received but skipped (logged as "Multi-operations disabled, skipping multirefund")
 - When `STRIPE_ENABLE_MULTI_OPERATIONS=true`:
   - `charge.updated` events are processed by the dedicated multicapture handler
-  - `charge.refunded` events are processed by the dedicated refund handler
+- In both cases, refund events are processed by the refund handler.
+
+The deployment brings the webhook endpoint named by `STRIPE_WEBHOOK_ID` up to the events the connector needs and fails
+if it cannot; an endpoint you manage yourself must be subscribed to the refund events by hand.
 
 ## Testing
 
@@ -392,7 +358,7 @@ All changes are fully backward compatible with **opt-in** configuration:
 #### For Merchants WITH Multicapture Support
 1. **Deploy Updated Code**: Deploy the updated connector with multicapture and refund support
 2. **Enable Feature**: Set `STRIPE_ENABLE_MULTI_OPERATIONS=true` in environment variables
-3. **Verify Webhook Events**: Ensure webhook endpoint includes `charge.updated` and `charge.refunded` events
+3. **Verify Webhook Events**: Ensure webhook endpoint includes `charge.updated` and the refund events
 4. **Set Capture Method**: Ensure `STRIPE_CAPTURE_METHOD=manual` for multicapture to work
 5. **Test Functionality**: Test multicapture and refund scenarios in your environment
 6. **Monitor Logs**: Monitor logs for multicapture and refund processing confirmation
@@ -423,9 +389,9 @@ STRIPE_WEBHOOK_SIGNING_SECRET=whsec_...
 
 ### Refund Processing
 
-- **Use API-Based Details**: Always use the enhanced refund processing for accurate records
-- **Handle Multiple Refunds**: Ensure your system can handle multiple refunds on the same charge
-- **Monitor Refund Status**: Track refund status and handle failed refunds appropriately
+- **Read each refund's state**: a `Pending` refund has not reached the customer yet; a `Failure` refund did not
+- **Handle Multiple Refunds**: one `Refund` transaction per refund, keyed by its `re_…` id
+- **Monitor Refund Status**: track `Pending` refunds on bank transfer and ACH, which can take days
 
 ### Webhook Management
 
@@ -443,8 +409,8 @@ STRIPE_WEBHOOK_SIGNING_SECRET=whsec_...
 - **Review Logs**: Check logs for multicapture processing errors
 
 #### Refund Processing Issues
-- **API Permissions**: Ensure Stripe API key has refund read permissions
-- **Webhook Configuration**: Verify `charge.refunded` is included in webhook events
+- **API Permissions**: Ensure Stripe API key can read refunds and PaymentIntents
+- **Webhook Configuration**: Verify `refund.created`, `refund.updated` and `refund.failed` are included in webhook events
 - **Refund Validation**: Check that refunds exist in Stripe before processing
 
 #### Webhook Routing Problems

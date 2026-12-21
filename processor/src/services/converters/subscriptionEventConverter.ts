@@ -10,6 +10,7 @@ import {
 import { PaymentTransactions } from '../../dtos/operations/payment-intents.dto';
 import { wrapStripeError } from '../../clients/stripe.client';
 import { StripeInvoiceExpanded } from '../types/stripe-subscription.type';
+import { fromStripeAmount } from '../../stripe-amount';
 
 export class SubscriptionEventConverter {
   public convert(
@@ -60,7 +61,6 @@ export class SubscriptionEventConverter {
     invoice: StripeInvoiceExpanded,
     isPaymentChargePending: boolean,
   ): TransactionData[] {
-    const charge = invoice.charge as Stripe.Charge;
     switch (event.type) {
       case StripeSubscriptionEvent.INVOICE_PAID:
         if (isPaymentChargePending) {
@@ -115,20 +115,11 @@ export class SubscriptionEventConverter {
           ];
         }
       case StripeEvent.CHARGE__REFUNDED:
-        return [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: this.populateChargeRefundAmount(charge),
-            interactionId: paymentIntentId,
-          },
-          {
-            type: PaymentTransactions.CHARGE_BACK,
-            state: PaymentStatus.SUCCESS,
-            amount: this.populateChargeRefundAmount(charge),
-            interactionId: paymentIntentId,
-          },
-        ];
+        // No transaction (ADR-034). A refund is recorded from refund.created / refund.updated, which name the refund,
+        // its own amount and its status. charge.refunded names only the charge's running total, and a refund is
+        // never a Chargeback: a Chargeback comes only from a dispute, which this connector does not model
+        // (business-rules/refunds-and-disputes.md Rules 1-2).
+        return [];
       /*case StripeSubscriptionEvent.PAYMENT_INTENT__CANCELED:
         return [
           {
@@ -174,21 +165,14 @@ export class SubscriptionEventConverter {
 
   private populateAmount(invoice: StripeInvoiceExpanded): Money {
     return {
-      centAmount: invoice.amount_paid,
+      centAmount: fromStripeAmount(invoice.amount_paid, invoice.currency),
       currencyCode: invoice.currency.toUpperCase(),
-    };
-  }
-
-  private populateChargeRefundAmount(charge: Stripe.Charge): Money {
-    return {
-      centAmount: charge.amount_refunded,
-      currencyCode: charge.currency.toUpperCase(),
     };
   }
 
   private populateFailedAmount(invoice: StripeInvoiceExpanded): Money {
     return {
-      centAmount: invoice.amount_due,
+      centAmount: fromStripeAmount(invoice.amount_due, invoice.currency),
       currencyCode: invoice.currency.toUpperCase(),
     };
   }

@@ -20,6 +20,14 @@ import { operationsRoute } from '../../src/routes/operation.route';
 import { StripePaymentService } from '../../src/services/stripe-payment.service';
 import { mockRoute__paymentIntent_succeed, mockRoute__paymentsComponents_succeed } from '../utils/mock-routes-data';
 import { appLogger } from '../../src/payment-sdk';
+import { CartBoundSessionHook } from '../../src/libs/fastify/hooks/cart-bound-session.hook';
+import { errorHandler } from '../../src/libs/fastify/error-handler';
+import * as Config from '../../src/config/config';
+import * as Context from '../../src/libs/fastify/context/context';
+import * as Logger from '../../src/libs/logger/index';
+
+// No request context here; the real hook, through the real plugins, is covered by test/server/cart-bound-session.wiring.spec.ts.
+const noopCartBoundSessionHook = { authenticate: () => async () => undefined } as unknown as CartBoundSessionHook;
 
 describe('/operations APIs', () => {
   const app = fastify({ logger: false });
@@ -82,11 +90,13 @@ describe('/operations APIs', () => {
   });
 
   beforeAll(async () => {
+    app.setErrorHandler(errorHandler); // as the server does: an authorization refusal answers 401
     await app.register(operationsRoute, {
       prefix: '/operations',
       oauth2AuthHook: spiedOauth2AuthenticationHook,
       jwtAuthHook: spiedJwtAuthenticationHook,
       sessionHeaderAuthHook: spiedSessionHeaderAuthenticationHook,
+      cartBoundSessionHook: noopCartBoundSessionHook,
       authorizationHook: spiedAuthorityAuthorizationHook,
       paymentService: spiedPaymentService,
     });
@@ -123,6 +133,43 @@ describe('/operations APIs', () => {
         environment: 'TEST',
         publishableKey: '',
       });
+    });
+
+    // SB3-208: Fastify serializes only what the response schema declares, so the field must be declared there.
+    test('a connected account of a platform set reaches the browser as stripeAccount', async () => {
+      jest.spyOn(spiedPaymentService, 'config').mockResolvedValueOnce({
+        environment: 'TEST',
+        publishableKey: 'pk_test_eu',
+        stripeAccount: 'acct_1Connected',
+      } as Awaited<ReturnType<StripePaymentService['config']>>);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/operations/config`,
+        headers: { 'x-session-id': sessionId, 'content-type': 'application/json' },
+      });
+
+      expect(response.statusCode).toEqual(200);
+      expect(response.json()).toStrictEqual({
+        environment: 'TEST',
+        publishableKey: 'pk_test_eu',
+        stripeAccount: 'acct_1Connected',
+      });
+    });
+
+    test('a standalone set or the default account: no stripeAccount key in the body', async () => {
+      jest
+        .spyOn(spiedPaymentService, 'config')
+        .mockResolvedValueOnce({ environment: 'TEST', publishableKey: 'pk_test_mx' });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: `/operations/config`,
+        headers: { 'x-session-id': sessionId, 'content-type': 'application/json' },
+      });
+
+      expect(response.statusCode).toEqual(200);
+      expect(response.json()).toStrictEqual({ environment: 'TEST', publishableKey: 'pk_test_mx' });
     });
   });
 
@@ -235,6 +282,57 @@ describe('/operations APIs', () => {
       //Then
       expect(responseGetStatus.statusCode).toEqual(200);
       expect(responseGetStatus.json()).toEqual(mockRoute__paymentIntent_succeed);
+    });
+
+    // R-010: the SDK's authorization hook ignores a scope's project; with multi-account mode on, capture, refund and
+    // cancel reach every configured account, so a token of another project is refused there.
+    describe('the token must be for this project', () => {
+      const capture = { actions: [{ action: 'capturePayment', amount: { centAmount: 1000, currencyCode: 'USD' } }] };
+      const send = () =>
+        app.inject({
+          method: 'POST',
+          url: `/operations/payment-intents/`,
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: capture,
+        });
+      const withToken = (multiAccountEnabled: boolean, scope: string) => [
+        jest
+          .spyOn(Config, 'getConfig')
+          .mockReturnValue({ multiAccountEnabled, projectKey: 'proj-1' } as unknown as ReturnType<
+            typeof Config.getConfig
+          >),
+        jest.spyOn(Context, 'getRequestContext').mockReturnValue({
+          authentication: { getPrincipal: () => ({ clientId: 'client-1', scope }) },
+        } as unknown as ReturnType<typeof Context.getRequestContext>),
+      ];
+      let spies: { mockRestore: () => void }[] = [];
+
+      afterEach(() => spies.forEach((spy) => spy.mockRestore()));
+
+      test('switch on: another project is refused before the payment is touched', async () => {
+        spies = withToken(true, 'manage_project:other-project manage_checkout_payment_intents:other-project');
+        const modify = jest.spyOn(spiedPaymentService, 'modifyPayment');
+
+        expect((await send()).statusCode).toEqual(401);
+        expect(modify).not.toHaveBeenCalled();
+      });
+
+      test('switch on: manage_checkout_payment_intents for this project is enough', async () => {
+        spies = withToken(true, 'manage_checkout_payment_intents:proj-1');
+        jest.spyOn(spiedPaymentService, 'modifyPayment').mockResolvedValue(mockRoute__paymentIntent_succeed);
+
+        expect((await send()).statusCode).toEqual(200);
+      });
+
+      test('switch off: another project is served, as before, and logged', async () => {
+        spies = withToken(false, 'manage_project:other-project');
+        const warn = jest.spyOn(Logger.log, 'warn');
+        jest.spyOn(spiedPaymentService, 'modifyPayment').mockResolvedValue(mockRoute__paymentIntent_succeed);
+
+        expect((await send()).statusCode).toEqual(200);
+        expect(warn.mock.calls.filter(([m]) => String(m).includes('[STRIPE_SCOPE_OTHER_PROJECT]'))).toHaveLength(1);
+        warn.mockRestore();
+      });
     });
   });
 });

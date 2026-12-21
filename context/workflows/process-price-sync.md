@@ -43,14 +43,29 @@ Stripe                    Processor                        Stripe          CT
   |         IF SAME AMOUNT — no action needed — stop           |              |
   |                           |                                |              |
   |         IF DIFFERENT AMOUNT:                               |              |
+  |                           |                                |              |
+  |                           | findStripePriceByProductAndPrice() searches   |
+  |                           | metadata['ct_variant_sku'] == the SKU of the  |
+  |                           | subscription's current Price                  |
+  |                           |-------------------------------->|              |
+  |                           |                                |              |
+  |         IF NO MATCH IS REUSED:                             |              |
+  |                           |                                |              |
   |                           | findStripeProductById(ctProductId):           |
   |                           | products.search metadata       |              |
   |                           |   ['ct_product_id'] == ctProductId            |
   |                           |-------------------------------->|              |
+  |                           | (no Stripe Product found →     |              |
+  |                           |  throws; sync aborted, logged) |              |
   |                           | prices.create({                |              |
   |                           |   amount: new CT amount,       |              |
   |                           |   interval: from subscription  |              |
-  |                           |     item's current price })    |              |
+  |                           |     item's current price,      |              |
+  |                           |   metadata: {                  |              |
+  |                           |     ct_variant_sku: that SKU   |              |
+  |                           |     ct_price_id: the CT price id              |
+  |                           |     ct_amount_scaled: 'true' (ISK/UGX only)     |
+  |                           |   }})                          |              |
   |                           |-------------------------------->|              |
   |                           | subscriptions.update(id,       |              |
   |                           |   { items: [new price ID],     |              |
@@ -64,13 +79,20 @@ Stripe                    Processor                        Stripe          CT
 ```
 
 The webhook route awaits `processSubscriptionEventUpcoming()` and replies `200` only after it returns
-(`processor/src/routes/stripe-payment.route.ts:370-373`, `processor/src/routes/stripe-payment.route.ts:383`).
+(`processor/src/routes/stripe-payment.route.ts:469-472`, `processor/src/routes/stripe-payment.route.ts:503`).
 The Stripe Product used for `prices.create` is found by `findStripeProductById()` — a
-`stripe.products.search` on `metadata['ct_product_id']`, not a `products.retrieve`.
+`stripe.products.search` on `metadata['ct_product_id']`, not a `products.retrieve`; when it finds none,
+`getOrCreateStripePriceForProduct()` throws and `synchronizeSubscriptionPrice()` logs it and returns — no price is
+created and the subscription is not updated.
 
 ---
 
 ## Steps Detail
+
+With multi-account mode on, `invoice.upcoming` can also arrive at a credential set's endpoint
+(`POST /stripe/webhooks/{ref}`), and the sync then runs on the subscription's account: every Stripe read and write
+below goes to that account. An event from an account not configured for that endpoint is answered 200 and
+discarded (`[STRIPE_ACCOUNT_IGNORED]`, `processor/src/routes/stripe-payment.route.ts` `answerVerifiedEvent()`).
 
 ### 1. Guard check
 - If `STRIPE_SUBSCRIPTION_PRICE_SYNC_ENABLED=false` → return immediately (no-op). `processSubscriptionEventUpcoming()`.
@@ -88,8 +110,9 @@ The Stripe Product used for `prices.create` is found by `findStripeProductById()
 - Compare `currentStripePrice.unit_amount` vs the CT master price's `centAmount`.
 - Same → log "already synchronized", return. Different → proceed.
 
-### 5. Price creation (`getOrCreateStripePriceForProduct()`)
-- When the amount differs, a new Stripe price is created with `unit_amount` = the new CT amount, and `recurring.interval`/`interval_count` copied from the current subscription item's price.
+### 5. Reuse attempt, then price creation (`getOrCreateStripePriceForProduct()`)
+- `findStripePriceByProductAndPrice()` searches Stripe prices where `metadata['ct_variant_sku']` equals the SKU of the subscription's current Price (`deprecated_` stripped; the product id only when that Price has none) — the same key and value checkout-time prices (`createStripePrice()`) write, so it can match them. A match is reused only with the same amount and currency, for ISK/UGX only when it carries `ct_amount_scaled`, and only if its interval also matches the subscription item's current interval.
+- When no match is reused, a new Stripe price is created with `unit_amount` = the new CT amount, `recurring.interval`/`interval_count` copied from the current subscription item's price, and metadata `ct_variant_sku` = that SKU, `ct_price_id` = the commercetools price id, and for ISK/UGX `ct_amount_scaled: 'true'`.
 
 ### 6. Subscription update
 - `updateSubscriptionPrice()` updates the subscription item to the new price ID with `proration_behavior: 'none'` and `billing_cycle_anchor: 'unchanged'`.
@@ -111,9 +134,9 @@ This is an inherent limitation of the Stripe event model. It is not an error —
 
 | Point | Condition | Path |
 |---|---|---|
-| Feature flag | `STRIPE_SUBSCRIPTION_PRICE_SYNC_ENABLED` not `'true'` (`processor/src/config/config.ts:338`) | No-op; return |
+| Feature flag | `STRIPE_SUBSCRIPTION_PRICE_SYNC_ENABLED` not `'true'` (`processor/src/config/config.ts:440`) | No-op; return |
 | Price comparison | CT amount == Stripe amount | No action |
-| Price comparison | CT amount != Stripe amount | Create new Stripe price + update subscription |
+| Price comparison | CT amount != Stripe amount | Attempt reuse → create + update |
 | CT product not found | Product deleted in CT | `getCommercetoolsProductPrice()` returns `undefined`; `synchronizeSubscriptionPrice()` logs a warning and returns |
 
 ---
@@ -125,3 +148,4 @@ This is an inherent limitation of the Stripe event model. It is not an error —
 | No `ct_product_id` on the Stripe Product | Product created without this metadata | `synchronizeSubscriptionPrice()` logs a warning and returns; sync skipped for this subscription |
 | CT product not found | Product deleted | Sync skipped; old price used for next cycle |
 | Stripe price creation fails | Stripe API error | Old price remains; subscriber charged old amount |
+| Subscription update fails | Stripe API error | New price created but not applied |

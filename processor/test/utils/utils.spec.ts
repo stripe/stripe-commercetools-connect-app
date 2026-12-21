@@ -1,9 +1,11 @@
 import Stripe from 'stripe';
 import { describe, test, expect, jest } from '@jest/globals';
 import {
+  authorizationFingerprint,
   convertDateToUnixTimestamp,
   convertPaymentResultCode,
   getLocalizedString,
+  idempotencyKey,
   isBankTransferNextAction,
   isConcurrentModificationError,
   isMicrodepositNextAction,
@@ -12,12 +14,14 @@ import {
   isTransientStripeError,
   isValidUUID,
   paidAmountMatchesTotal,
+  paramsDigest,
   parseJSON,
   parseTimeString,
   redactError,
   transformVariantAttributes,
 } from '../../src/utils';
 import { PaymentOutcome } from '../../src/dtos/mock-payment.dto';
+import { captureRealCtRejection } from './real-ct-errors';
 
 describe('parseJSON', () => {
   test('should parse valid JSON string', () => {
@@ -449,6 +453,57 @@ describe('isRetryableCtError', () => {
   test('classifies an unknown non-Error value without a retryable signal as NOT retryable', () => {
     expect(isRetryableCtError({ foo: 'bar' })).toBe(false);
   });
+
+  // SB3-287: the status decides, not the text.
+  test.each([500, 504, 599])('classifies a commercetools %s (statusCode) as retryable', (statusCode) => {
+    expect(isRetryableCtError(Object.assign(new Error('Internal Server Error'), { statusCode }))).toBe(true);
+  });
+
+  test("classifies the client's network failure (a plain { body, error } object with statusCode 0) as retryable", () => {
+    const networkFailure = {
+      body: null,
+      error: { code: 'NetworkError', statusCode: 0, message: 'fetch failed' },
+    };
+    expect(isRetryableCtError(networkFailure)).toBe(true);
+  });
+
+  test('classifies an Error whose network code is only on its cause as retryable', () => {
+    const fetchFailed = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+    });
+    expect(isRetryableCtError(fetchFailed)).toBe(true);
+  });
+
+  test('keeps a 4xx terminal even when its message happens to contain a retryable token', () => {
+    const badRequest = Object.assign(
+      new Error('Cart 5a409c02-5029-4b7e-a502-0f9d6c1b2e3a: field "state" is invalid.'),
+      {
+        code: 'InvalidField',
+        statusCode: 400,
+      },
+    );
+    expect(isRetryableCtError(badRequest)).toBe(false);
+    expect(isRetryableCtError(Object.assign(new Error('Not found'), { statusCode: 404 }))).toBe(false);
+  });
+});
+
+// SB3-287: the values the shipped commercetools client really rejects with, one per failure shape. Hand-built
+// mocks missed that a network failure is not an Error and that 500 and 504 were not in the token list.
+describe('isRetryableCtError — real commercetools client rejections (SB3-287)', () => {
+  test.each([
+    ['409', true],
+    ['429', true],
+    ['500', true],
+    ['502', true],
+    ['503', true],
+    ['504', true],
+    ['socket-reset', true],
+    ['conn-refused', true],
+    ['timeout', true],
+    ['400', false],
+  ] as const)('%s → retryable %s', async (shape, expected) => {
+    expect(isRetryableCtError(await captureRealCtRejection(shape))).toBe(expected);
+  });
 });
 
 describe('isConcurrentModificationError', () => {
@@ -592,5 +647,132 @@ describe('isTransientStripeError', () => {
     ['nothing', undefined],
   ])('is permanent for %s', (_case, error) => {
     expect(isTransientStripeError(error)).toBe(false);
+  });
+});
+
+describe('idempotencyKey', () => {
+  test('joins the operation and its parts with "-"', () => {
+    expect(idempotencyKey('capture', ['pay-1', 500, 0, 'p0s1f0'])).toBe('capture-pay-1-500-0-p0s1f0');
+  });
+
+  test('names no account when none is passed, and appends one only when passed', () => {
+    expect(idempotencyKey('cancel', ['pay-1'])).toBe('cancel-pay-1');
+    expect(idempotencyKey('cancel', ['pay-1'])).not.toContain('acct_');
+    expect(idempotencyKey('cancel', ['pay-1'], 'acct_123')).toBe('cancel-pay-1-acct_123');
+  });
+
+  test.each([
+    ['refund', ['p', 100, 0], 'refund-p-100-0'],
+    ['subscription', ['c', 7], 'subscription-c-7'],
+    ['subscription', ['c', 7, 'seti_1'], 'subscription-c-7-seti_1'],
+    ['hold', ['c', 'in_1', 'cart-drift'], 'hold-c-in_1-cart-drift'],
+  ])('reproduces the key that was derived before the helper existed: %s', (operation, parts, expected) => {
+    expect(idempotencyKey(operation, parts)).toBe(expected);
+  });
+
+  test('replaces a key longer than 255 characters by the operation and a SHA-256 of it', () => {
+    const slug = 'a'.repeat(256);
+    const key = idempotencyKey('custom-line-item-product', [slug, 'f'.repeat(32)]);
+    expect(key).toMatch(/^custom-line-item-product-[0-9a-f]{64}$/);
+    expect(key.length).toBeLessThanOrEqual(255);
+    expect(idempotencyKey('custom-line-item-product', [slug, 'f'.repeat(32)])).toBe(key);
+    expect(idempotencyKey('custom-line-item-product', [slug, 'e'.repeat(32)])).not.toBe(key);
+  });
+
+  test('keeps a key of exactly 255 characters as it is', () => {
+    const part = 'x'.repeat(255 - 'op-'.length);
+    expect(idempotencyKey('op', [part])).toBe(`op-${part}`);
+  });
+});
+
+describe('paramsDigest', () => {
+  test('is 32 hex characters and stable for equal objects', () => {
+    const digest = paramsDigest({ amount: 100, currency: 'usd' });
+    expect(digest).toMatch(/^[0-9a-f]{32}$/);
+    expect(paramsDigest({ amount: 100, currency: 'usd' })).toBe(digest);
+  });
+
+  test('differs when one field differs', () => {
+    expect(paramsDigest({ amount: 100, currency: 'usd' })).not.toBe(paramsDigest({ amount: 101, currency: 'usd' }));
+  });
+
+  test('ignores undefined fields', () => {
+    expect(paramsDigest({ amount: 100, phone: undefined })).toBe(paramsDigest({ amount: 100 }));
+  });
+
+  test('accepts no params', () => {
+    expect(paramsDigest(undefined)).toBe(paramsDigest(null));
+  });
+});
+
+describe('authorizationFingerprint', () => {
+  test('is p0s0f0 with no transactions and with an Initial Authorization', () => {
+    expect(authorizationFingerprint()).toBe('p0s0f0');
+    expect(authorizationFingerprint([])).toBe('p0s0f0');
+    expect(authorizationFingerprint([{ type: 'Authorization', state: 'Initial' }])).toBe('p0s0f0');
+  });
+
+  test('counts only Authorization transactions', () => {
+    expect(
+      authorizationFingerprint([
+        { type: 'Authorization', state: 'Success' },
+        { type: 'Charge', state: 'Success' },
+        { type: 'Refund', state: 'Failure' },
+      ]),
+    ).toBe('p0s1f0');
+  });
+
+  test('moves when one Authorization changes state in place, which a count of transactions would not', () => {
+    const pending = authorizationFingerprint([{ type: 'Authorization', state: 'Pending' }]);
+    const success = authorizationFingerprint([{ type: 'Authorization', state: 'Success' }]);
+    expect(pending).toBe('p1s0f0');
+    expect(success).toBe('p0s1f0');
+    expect(success).not.toBe(pending);
+  });
+
+  test('counts each state apart', () => {
+    expect(
+      authorizationFingerprint([
+        { type: 'Authorization', state: 'Pending' },
+        { type: 'Authorization', state: 'Failure' },
+        { type: 'Authorization', state: 'Failure' },
+      ]),
+    ).toBe('p1s0f2');
+  });
+});
+
+// SB3-285: ISK and UGX are whole units in commercetools and two-decimal in Stripe's API.
+describe('paidAmountMatchesTotal — ISK/UGX (SB3-285)', () => {
+  test('rejects the 1% under-collection: Stripe 50000 ISK is 500 ISK, not the 50,000 ISK cart', () => {
+    expect(paidAmountMatchesTotal(50000, 'isk', { centAmount: 50000, currencyCode: 'ISK' })).toBe(false);
+  });
+
+  test('accepts the full ISK value expressed in Stripe units', () => {
+    expect(paidAmountMatchesTotal(5000000, 'isk', { centAmount: 50000, currencyCode: 'ISK' })).toBe(true);
+  });
+
+  test('UGX: rejects 500000, accepts 50000000 for a 500,000 UGX cart', () => {
+    const cart = { centAmount: 500000, currencyCode: 'UGX' };
+    expect(paidAmountMatchesTotal(500000, 'ugx', cart)).toBe(false);
+    expect(paidAmountMatchesTotal(50000000, 'ugx', cart)).toBe(true);
+  });
+
+  test('the tolerance is one commercetools unit, scaled to Stripe units', () => {
+    const cart = { centAmount: 50000, currencyCode: 'ISK' };
+    expect(paidAmountMatchesTotal(4999900, 'isk', cart, 1)).toBe(true);
+    expect(paidAmountMatchesTotal(4999800, 'isk', cart, 1)).toBe(false);
+  });
+});
+
+// SB3-307, MGA (validated live 2026-12-03): Stripe takes whole ariary; commercetools keeps two decimals.
+describe('paidAmountMatchesTotal — MGA (SB3-307)', () => {
+  const cart = { centAmount: 1000000, currencyCode: 'MGA' };
+
+  test('rejects the 100x overcharge: Stripe 1000000 MGA is one million ariary, not the 10,000 MGA cart', () => {
+    expect(paidAmountMatchesTotal(1000000, 'mga', cart)).toBe(false);
+  });
+
+  test('accepts 10000 in Stripe units for a 10,000 MGA cart', () => {
+    expect(paidAmountMatchesTotal(10000, 'mga', cart)).toBe(true);
   });
 });

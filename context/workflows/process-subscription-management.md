@@ -28,7 +28,7 @@ Merchant                  Processor                        Stripe          CT
 The `DELETE` endpoint above cancels the subscription in Stripe. Stripe then emits
 `customer.subscription.deleted` — also fired when a subscription is canceled from the Stripe
 Dashboard or is exhausted by Dunning. The connector subscribes to this event
-(`connectors/actions.ts` → `enabled_events`) and routes it (`routes/stripe-payment.route.ts`) to
+(`clients/stripe-webhook-endpoints.ts` → `WEBHOOK_ENABLED_EVENTS`) and routes it (`routes/stripe-payment.route.ts`) to
 `processSubscriptionEventDeleted()` (`stripe-subscription.service.ts`), which:
 
 1. Resolves the CT Payment from the subscription's `ct_payment_id` metadata, then the cart from that payment.
@@ -159,6 +159,26 @@ When changing subscription variant/price, `getCreateSubscriptionPriceId()` follo
 | Price change | Different amount | Deprecate old, create new |
 | Proration | `proration_behavior` on variant | Applied per variant configuration |
 | Advanced update | Raw Stripe params provided | No CT product lookup |
+
+**With multi-account mode on**, the management API finds a subscription's account through the customer:
+- the optional `storeKey` query parameter is a first hint only (`processor/src/routes/stripe-subscription.route.ts:31-38`);
+- the walk then covers every configured account of the customer's map, then the default account with the single
+  `stripeConnector_stripeCustomerId` field (`processor/src/services/credentials/account-resolver.ts`
+  `resolveCustomerAccounts()`); every saved customer — each map entry, and the default account's
+  single field — is verified on its own account first, and one that is not this customer contributes nothing
+  (`[STRIPE_CUSTOMER_MAP_INVALID]`, `stripe-subscription.service.ts` `findCustomerSubscriptions()`);
+- listing requires `manage_project` or `manage_subscriptions` in both modes, as cancel, update and patch do
+  (`stripe-subscription.route.ts:137`);
+- a cancel, update or patch that fails on a non-default account answers a generic message; the Stripe details are in
+  the log only (`subscriptionChangeFailed()`, `stripe-subscription.service.ts:2876-2888`).
+
+**In both modes**, the default account's single `stripeConnector_stripeCustomerId` is verified like a map entry
+(its `metadata.ct_customer_id` must be this customer; deleted or missing counts as not), and one that fails
+contributes nothing. With the switch off that is the only account, so a customer whose saved id fails gets
+`200 { "subscriptions": [] }` from the list and "does not belong to customer" (400) from cancel, update and patch
+(`stripe-subscription.service.ts`, `:3155-3161`).
+Remedy: when that Stripe customer really is this shopper's, set `metadata.ct_customer_id` on it; when it is someone
+else's, correct the saved id (`host-integration.md` P4).
 
 ---
 

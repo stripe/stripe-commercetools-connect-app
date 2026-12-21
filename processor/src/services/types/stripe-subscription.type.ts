@@ -8,6 +8,7 @@ import {
 } from '@commercetools/connect-payments-sdk';
 import { PaymentAmount } from '@commercetools/connect-payments-sdk/dist/commercetools/types/payment.type';
 import Stripe from 'stripe';
+import type { StripeTarget } from '../credentials/account-resolver';
 
 export interface ExtendedPaymentAmount extends PaymentAmount {
   totalCentAmount: number;
@@ -60,18 +61,28 @@ export interface CreateStripePriceProps {
   product: LineItem;
   stripeProductId: string;
   attributes: SubscriptionAttributes;
+  /** The Stripe price this one replaces, when the existing price was deactivated or found inactive. */
+  replacesPriceId?: string;
+  /** The account the price is created in. Absent: the default target. */
+  target?: StripeTarget;
 }
 
 export interface CreateStripeShippingPriceProps {
   shipping: ShippingInfo;
   stripeProductId: string;
   attributes: SubscriptionAttributes;
+  /** The Stripe price this one replaces, when the existing price was deactivated or found inactive. */
+  replacesPriceId?: string;
+  /** The account the price is created in. Absent: the default target. */
+  target?: StripeTarget;
 }
 
 export interface CreateSetupIntentProps {
   cart: Cart;
   stripeCustomerId: string;
   offSession?: boolean;
+  /** The account the SetupIntent is created in. Absent: the default target. */
+  target?: StripeTarget;
 }
 
 export interface GetCurrentPaymentProps {
@@ -86,11 +97,15 @@ export interface UpdateSubscriptionMetadataProps {
   ctPaymentId?: string;
   customerId?: string;
   orderId?: string;
+  /** The account the subscription lives in. Absent: the default target. */
+  target?: StripeTarget;
 }
 
 export interface BasicSubscriptionData {
   cart: Cart;
   stripeCustomerId: string;
+  /** The account this purchase goes to: the cart's account (resolveCartTarget), resolved once. */
+  target: StripeTarget;
   subscriptionParams: Stripe.SubscriptionCreateParams;
   billingAddress?: string;
   merchantReturnUrl: string;

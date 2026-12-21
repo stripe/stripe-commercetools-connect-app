@@ -33,6 +33,72 @@ export const stripeCustomerIdCustomType: TypeDraft = {
   ],
 };
 
+export const stripeCustomerIdsByAccountFieldName = 'stripeConnector_stripeCustomerIdsByAccount';
+
+/**
+ * The customer type with the per-account map: a JSON object { "acct_…": "cus_…" } for every account except the
+ * default one, whose customer stays in stripeCustomerIdFieldName. Post-deploy adds it only in multi-account mode.
+ */
+export const stripeCustomerIdsByAccountCustomType: TypeDraft = {
+  ...stripeCustomerIdCustomType,
+  fieldDefinitions: [
+    ...(stripeCustomerIdCustomType.fieldDefinitions ?? []),
+    {
+      type: {
+        name: 'String',
+      },
+      name: stripeCustomerIdsByAccountFieldName,
+      label: {
+        en: 'Stripe Customer IDs by account',
+      },
+      required: false,
+      inputHint: 'MultiLine',
+    },
+  ],
+};
+
+export const stripeAccountFieldName = 'stripeConnector_stripeAccountId';
+export const stripeCartIdFieldName = 'stripeConnector_ctCartId';
+
+/**
+ * The connector's own transaction type, on a Payment's first transaction: the Stripe account the payment was created
+ * in, and the commercetools cart it was created for.
+ */
+export const transactionStripeAccountCustomType: TypeDraft = {
+  key: process.env.CT_CUSTOM_TYPE_STRIPE_TRANSACTION_KEY || 'payment-connector-stripe-transaction',
+  name: {
+    en: 'Stripe Transaction',
+  },
+  description: {
+    en: 'Stores the Stripe account a payment was created in and the commercetools cart it was created for, on its initial transaction',
+  },
+  resourceTypeIds: ['transaction'],
+  fieldDefinitions: [
+    {
+      type: {
+        name: 'String',
+      },
+      name: stripeAccountFieldName,
+      label: {
+        en: 'Stripe Account ID',
+      },
+      required: false,
+      inputHint: 'SingleLine',
+    },
+    {
+      type: {
+        name: 'String',
+      },
+      name: stripeCartIdFieldName,
+      label: {
+        en: 'commercetools Cart ID',
+      },
+      required: false,
+      inputHint: 'SingleLine',
+    },
+  ],
+};
+
 export const lineItemProductSubscriptionIdField = 'stripeConnector_productSubscriptionId';
 export const lineItemStripeSubscriptionIdField = 'stripeConnector_stripeSubscriptionId';
 export const lineItemStripeSubscriptionErrorField = 'stripeConnector_stripeSubscriptionError';

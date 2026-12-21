@@ -135,7 +135,7 @@ The `stripeConfig` option allows you to override backend configuration from the 
 
 - **Customizing Appearance**: Override the backend appearance configuration (`STRIPE_APPEARANCE_PAYMENT_ELEMENT` or `STRIPE_APPEARANCE_EXPRESS_CHECKOUT`) for specific implementations
 - **Layout Customization**: Adjust the payment element layout (`STRIPE_LAYOUT`) per use case (accordion, tabs)
-- **Payment Method Options**: Configure payment method-specific options such as PIX expiration times, Boleto settings, or multicapture configurations
+- **Payment Method Options**: Set the PIX and Boleto expiration (`pix.expires_after_seconds`, `boleto.expires_after_days`); any other option is ignored
 - **Billing Address Collection**: Control how billing addresses are collected (`STRIPE_COLLECT_BILLING_ADDRESS`) per implementation
 
 #### stripeConfig Structure
@@ -148,7 +148,7 @@ stripeConfig: {
         collectBillingAddress?: 'auto' | 'never' | 'if_required'  // Overrides STRIPE_COLLECT_BILLING_ADDRESS
     },
     paymentIntent?: {
-        paymentMethodOptions?: Record<string, Record<string, unknown>>  // Payment method-specific options
+        paymentMethodOptions?: Record<string, Record<string, unknown>>  // Only pix.expires_after_seconds and boleto.expires_after_days (numbers) are applied
     }
 }
 ```
@@ -174,7 +174,7 @@ const enabler = new Enabler({
 });
 ```
 
-**Note**: When `stripeConfig` is provided, frontend configuration takes precedence over backend environment variables. If a property is not specified in `stripeConfig`, the backend configuration is used as fallback.
+**Note**: When `stripeConfig` is provided, frontend configuration takes precedence over backend environment variables, except `paymentIntent.paymentMethodOptions`, which never replaces a backend value. If a property is not specified in `stripeConfig`, the backend configuration is used as fallback.
 
 ### PaymentResult Structure
 

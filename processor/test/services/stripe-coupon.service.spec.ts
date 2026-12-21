@@ -6,6 +6,7 @@ import { customLineItem, lineItem, mockGetSubscriptionCartWithVariant, shippingI
 
 // Mock the dependencies
 const mockStripeApi = jest.fn();
+const mockStripeClientForSet = jest.fn();
 const mockConvertDateToUnixTimestamp = jest.fn();
 const mockGetLocalizedString = jest.fn();
 const mockLog = {
@@ -17,6 +18,7 @@ const mockLog = {
 // Mock modules before importing
 jest.doMock('../../src/clients/stripe.client', () => ({
   stripeApi: mockStripeApi,
+  stripeClientForSet: mockStripeClientForSet,
 }));
 
 jest.doMock('../../src/libs/logger', () => ({
@@ -665,6 +667,39 @@ describe('StripeCouponService', () => {
 
   // ADR-026 / point 7: the coupon service owns which codes it can represent as an invoice-wide coupon. The
   // subscription flow refuses what this rejects rather than re-deriving the target rule itself.
+  // SB3-307 (R-231): the invoice guard asks the coupon service for the percentage it translates (ADR-018).
+  describe('invoiceWidePercentOffPermyriad', () => {
+    const totalCode = (value: object, state = 'MatchesCart') => ({
+      state,
+      discountCode: { id: 'dc', obj: { cartDiscounts: [{ obj: { target: { type: 'totalPrice' }, value } }] } },
+    });
+    const cartWithCodes = (...codes: object[]) =>
+      ({ ...mockGetSubscriptionCartWithVariant(1), discountCodes: codes }) as unknown as Cart;
+
+    it('is the permyriad of the one invoice-wide relative code', () => {
+      expect(
+        service.invoiceWidePercentOffPermyriad(cartWithCodes(totalCode({ type: 'relative', permyriad: 3333 }))),
+      ).toBe(3333);
+    });
+
+    it('is undefined for an absolute code, a code commercetools does not apply, or no code', () => {
+      expect(
+        service.invoiceWidePercentOffPermyriad(cartWithCodes(totalCode({ type: 'absolute', money: [] }))),
+      ).toBeUndefined();
+      expect(
+        service.invoiceWidePercentOffPermyriad(
+          cartWithCodes(totalCode({ type: 'relative', permyriad: 5000 }, 'DoesNotMatchCart')),
+        ),
+      ).toBeUndefined();
+      expect(service.invoiceWidePercentOffPermyriad(cartWithCodes())).toBeUndefined();
+    });
+
+    it('is undefined when more than one relative code would translate', () => {
+      const code = totalCode({ type: 'relative', permyriad: 1000 });
+      expect(service.invoiceWidePercentOffPermyriad(cartWithCodes(code, code))).toBeUndefined();
+    });
+  });
+
   describe('translatesToWholeInvoiceCoupon', () => {
     const codeWith = (state: string, targetType?: string) => ({
       state,
@@ -1075,6 +1110,45 @@ describe('StripeCouponService', () => {
       expect(config.currency).toBe('USD');
     });
 
+    // SB3-285: an ISK amount-off is sent to Stripe in its two-decimal representation; JPY is unchanged.
+    it('expresses an ISK amount-off in Stripe units and leaves JPY unchanged', () => {
+      const isk = {
+        ...multiCurrencyDiscount,
+        cartDiscounts: [
+          {
+            obj: {
+              value: {
+                type: 'absolute',
+                money: [{ type: 'centPrecision', currencyCode: 'ISK', centAmount: 1000, fractionDigits: 0 }],
+              },
+            },
+          },
+        ],
+      };
+
+      expect(service.getDiscountConfig(isk, 'ISK').amountOff).toBe(100000);
+      expect(service.getDiscountConfig(multiCurrencyDiscount, 'JPY').amountOff).toBe(900);
+    });
+
+    // SB3-307 (R-160): an amount-off lowers what the payer pays, so a fraction of an ariary is rounded down.
+    it('rounds an MGA amount-off with a fraction of an ariary down', () => {
+      const mga = {
+        ...multiCurrencyDiscount,
+        cartDiscounts: [
+          {
+            obj: {
+              value: {
+                type: 'absolute',
+                money: [{ type: 'centPrecision', currencyCode: 'MGA', centAmount: 1050, fractionDigits: 2 }],
+              },
+            },
+          },
+        ],
+      };
+
+      expect(service.getDiscountConfig(mga, 'MGA').amountOff).toBe(10);
+    });
+
     it('matches the currency case-insensitively', () => {
       const config = service.getDiscountConfig(multiCurrencyDiscount, 'usd');
 
@@ -1321,6 +1395,82 @@ describe('StripeCouponService', () => {
         percentOff: 10,
         amount: { percent_off: 10 },
       });
+    });
+  });
+
+  // SB3-208: coupons live per Stripe account, with the same id (the commercetools discount code id) in each.
+  describe('on a Stripe account (multi-account mode)', () => {
+    const CONNECTED = {
+      set: { ref: 'eu', account: 'acct_1Platform' },
+      account: 'acct_1Connected',
+      stripeAccount: 'acct_1Connected',
+    };
+    let setStripe: any;
+    const cart = {
+      totalPrice: { type: 'centPrecision', currencyCode: 'USD', centAmount: 10000, fractionDigits: 2 },
+      discountCodes: [
+        {
+          state: 'MatchesCart',
+          discountCode: {
+            id: 'discount-123',
+            obj: {
+              id: 'discount-123',
+              cartDiscounts: [
+                { obj: { value: { type: 'relative', permyriad: 1000 }, target: { type: 'totalPrice' } } },
+              ],
+            },
+          },
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      setStripe = { coupons: { retrieve: jest.fn(), create: jest.fn(), del: jest.fn() } };
+      mockStripeClientForSet.mockReturnValue(setStripe);
+    });
+
+    it("retrieved, deleted and created on the set's client with the Stripe-Account header", async () => {
+      setStripe.coupons.retrieve.mockResolvedValue({ id: 'discount-123', valid: true, deleted: false, percent_off: 5 });
+      setStripe.coupons.del.mockResolvedValue({});
+      setStripe.coupons.create.mockResolvedValue({ id: 'discount-123' });
+
+      await expect(service.getStripeCoupons(cart, CONNECTED)).resolves.toEqual([{ coupon: 'discount-123' }]);
+
+      expect(setStripe.coupons.retrieve).toHaveBeenCalledWith('discount-123', { stripeAccount: 'acct_1Connected' });
+      expect(setStripe.coupons.del).toHaveBeenCalledWith('discount-123', { stripeAccount: 'acct_1Connected' });
+      expect(setStripe.coupons.create).toHaveBeenCalledWith(expect.objectContaining({ id: 'discount-123' }), {
+        stripeAccount: 'acct_1Connected',
+      });
+      expect(mockStripe.coupons.retrieve).not.toHaveBeenCalled();
+      expect(mockStripe.coupons.create).not.toHaveBeenCalled();
+    });
+
+    it('a coupon missing in that account is created there, whatever the default account holds', async () => {
+      setStripe.coupons.retrieve.mockRejectedValue(new Error('No such coupon'));
+      setStripe.coupons.create.mockResolvedValue({ id: 'discount-123' });
+
+      await expect(service.getStripeCoupons(cart, CONNECTED)).resolves.toEqual([{ coupon: 'discount-123' }]);
+
+      expect(setStripe.coupons.create).toHaveBeenCalledTimes(1);
+      expect(mockStripeApi).not.toHaveBeenCalled();
+    });
+
+    it('on the default target: exactly the arguments of before', async () => {
+      mockStripe.coupons.retrieve.mockResolvedValue({
+        id: 'discount-123',
+        valid: true,
+        deleted: false,
+        percent_off: 5,
+      });
+      mockStripe.coupons.del.mockResolvedValue({});
+      mockStripe.coupons.create.mockResolvedValue({ id: 'discount-123' });
+
+      await service.getStripeCoupons(cart);
+
+      expect(mockStripe.coupons.retrieve.mock.calls).toEqual([['discount-123']]);
+      expect(mockStripe.coupons.del.mock.calls).toEqual([['discount-123']]);
+      expect(mockStripe.coupons.create.mock.calls[0]).toHaveLength(1);
+      expect(mockStripeClientForSet).not.toHaveBeenCalled();
     });
   });
 });

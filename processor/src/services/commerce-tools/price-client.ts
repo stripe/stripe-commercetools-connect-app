@@ -33,12 +33,15 @@ export const getProductById = async (productId: string): Promise<Product | undef
   }
 };
 
+/** The master price of a product, with the commercetools price id it was read from. */
+export type CommercetoolsProductPrice = PaymentAmount & { priceId: string };
+
 /**
  * Gets the current price of a product from its master variant
  * @param productId - The commercetools product ID
  * @returns The current price or undefined if not found
  */
-export const getProductMasterPrice = async (productId: string): Promise<PaymentAmount | undefined> => {
+export const getProductMasterPrice = async (productId: string): Promise<CommercetoolsProductPrice | undefined> => {
   try {
     const product = await getProductById(productId);
 
@@ -54,7 +57,8 @@ export const getProductMasterPrice = async (productId: string): Promise<PaymentA
     return {
       centAmount: price.discounted?.value.centAmount ?? price.value.centAmount,
       currencyCode: price.value.currencyCode,
-      fractionDigits: price.value.fractionDigits || 2,
+      fractionDigits: price.value.fractionDigits ?? 2,
+      priceId: price.id,
     };
   } catch (error) {
     log.error('Error getting product master price', { error: redactError(error), productId });
@@ -115,6 +119,6 @@ const findPriceById = (prices: Price[] | undefined, priceId: string): PaymentAmo
   return {
     centAmount: price.discounted?.value.centAmount ?? price.value.centAmount,
     currencyCode: price.value.currencyCode,
-    fractionDigits: price.value.fractionDigits || 2,
+    fractionDigits: price.value.fractionDigits ?? 2,
   };
 };

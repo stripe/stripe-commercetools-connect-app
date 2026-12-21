@@ -8,6 +8,11 @@ This document summarizes the recent architectural improvements and enhancements 
 
 ### 1. Multicapture and Multirefund Opt-In Feature (Configuration Change)
 
+> **Superseded for refunds (ADR-034, SB3-293).** Refunds no longer depend on `STRIPE_ENABLE_MULTI_OPERATIONS`:
+> every refund, one or several, is recorded from `refund.created` / `refund.updated` / `refund.failed` as one Refund
+> transaction keyed by its `re_` id, and `charge.refunded` writes nothing. `processStripeEventRefunded()` is removed.
+> What follows about refunds describes the earlier behaviour; the multicapture parts still apply.
+
 The connector now provides opt-in support for advanced multicapture and multirefund features, ensuring backward compatibility for merchants without multicapture support in their Stripe accounts.
 
 #### Feature Overview

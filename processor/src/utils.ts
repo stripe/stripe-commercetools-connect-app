@@ -1,8 +1,10 @@
 import Stripe from 'stripe';
-import { Attribute, LocalizedString } from '@commercetools/platform-sdk';
+import { createHash } from 'crypto';
+import { Attribute, LocalizedString, Transaction } from '@commercetools/platform-sdk';
 import { PaymentOutcome } from './dtos/stripe-payment.dto';
 import { StripeEvent } from './services/types/stripe-payment.type';
 import { METADATA_SUBSCRIPTION_ID_FIELD } from './constants';
+import { toStripeAmount } from './stripe-amount';
 
 export const parseJSON = <T extends object | []>(json?: string): T => {
   try {
@@ -144,9 +146,13 @@ export const isEventRefund = (event: Stripe.Event): boolean => {
  *     against `totalGross` would reject every legitimate order in a tax-on-top configuration
  *     (the false-positive failure mode, from the other direction).
  *
- * Integer comparison in the currency's minor unit, NOT divided by 100: commercetools `centAmount`
- * already respects the currency's fractionDigits and so does Stripe's amount, so this is correct for
- * USD and for zero-decimal currencies (JPY). Equality rejects both a shortfall and an overpayment.
+ * Integer comparison in STRIPE units. `paidAmount` is always a Stripe amount; the expected total is a
+ * commercetools amount and is converted with `toStripeAmount` before comparing (ADR-031). The two units
+ * agree for USD, JPY and almost every currency, but not for ISK, UGX and MGA, so the raw integers are never compared.
+ * One amount converted once is exact for ISK/UGX and rounded
+ * up for MGA, the same rounding the PaymentIntent used. An invoice is different: Stripe rounds each Price on its own,
+ * so a subscription caller passes `expectedStripeAmount`, the total as Stripe bills it. Equality rejects both under-
+ * and over-payment.
  */
 export const paidAmountMatchesTotal = (
   paidAmount: number,
@@ -157,9 +163,14 @@ export const paidAmountMatchesTotal = (
   // percentage coupon once, half-up, on the invoice subtotal, while commercetools rounds with the project's
   // priceRoundingMode (HalfEven by default), so the two can differ by one minor unit. The tolerance absorbs
   // that without widening enough to admit a real mischarge, which is bounded below by a whole discount amount.
+  // Expressed in commercetools minor units and scaled to Stripe units with the amount.
   toleranceMinorUnits = 0,
+  // The expected total already in Stripe units, when the caller knows how Stripe built it (an invoice summed line by
+  // line, ADR-031). Defaults to one conversion of `expectedTotal`.
+  expectedStripeAmount = toStripeAmount(expectedTotal.centAmount, expectedTotal.currencyCode),
 ): boolean => {
-  const amountMatches = Math.abs(paidAmount - expectedTotal.centAmount) <= toleranceMinorUnits;
+  const toleranceStripeUnits = toStripeAmount(toleranceMinorUnits, expectedTotal.currencyCode);
+  const amountMatches = Math.abs(paidAmount - expectedStripeAmount) <= toleranceStripeUnits;
   const currencyMatches = paidCurrency.toLowerCase() === expectedTotal.currencyCode.toLowerCase();
   return amountMatches && currencyMatches;
 };
@@ -170,38 +181,93 @@ export const paidAmountMatchesTotal = (
  * (auth, not-found, validation, a terminal 400 such as MissingTaxRateForCountry / InvalidField) would
  * just redeliver in vain (a retry storm). Shared by the subscription webhook handlers and the one-time
  * `payment_intent.succeeded` path so the two classify "retryable" identically (reuses ADR-015).
+ *
+ * This token list is only the last resort of `isRetryableCtError`, for a value that carries no
+ * status and no code.
  */
 export const RETRYABLE_CT_ERROR = /ConcurrentModification|409|429|50[23]|ETIMEDOUT|ECONNRESET/i;
 
 /**
- * True when an unknown thrown value is a transient/retryable commercetools-write failure per
- * RETRYABLE_CT_ERROR. Centralises the classification so every caller decides identically.
+ * Error codes that mark a commercetools failure transient when the value carries no HTTP status. `HttpError` is
+ * @commercetools/ts-client's code for any failed request; it carries a status whenever commercetools answered, so
+ * without one it is a request that got no answer — measured with a `timeout` set on the http middleware: the
+ * aborted request rejects with `{ code: 'HttpError', message: 'This operation was aborted' }` and no status. The
+ * connector configures no timeout today (a hanging request ends as the status-0 NetworkError); this covers one, on
+ * calls through the raw commercetools client only — the payments SDK wraps it in an error with no status and the
+ * HttpError on its `cause`, which stays terminal.
+ */
+const RETRYABLE_CT_CODES = new Set(['ConcurrentModification', 'NetworkError', 'HttpError']);
+
+/**
+ * Node and undici codes of a request that never got an answer, found on a fetch failure's `cause`. Defensive: the
+ * shipped client wraps these into a status-0 NetworkError (measured), so this only serves a caller that passes a
+ * raw fetch failure.
+ */
+const NETWORK_FAILURE_CODE =
+  /^(UND_ERR_|ECONNRESET$|ECONNREFUSED$|ECONNABORTED$|ETIMEDOUT$|EPIPE$|EAI_AGAIN$|ENOTFOUND$|EHOSTUNREACH$|ENETUNREACH$)/;
+
+/**
+ * The parts of a failure that may carry its status and code: the value itself and, when it is the plain
+ * `{ body, error }` object @commercetools/ts-client rejects with on a network failure, its inner `error`.
+ */
+const ctFailureParts = (error: unknown): Record<string, unknown>[] => {
+  if (error === null || typeof error !== 'object') return [];
+  const outer = error as Record<string, unknown>;
+  const inner = outer.error;
+  return inner !== null && typeof inner === 'object' ? [outer, inner as Record<string, unknown>] : [outer];
+};
+
+/**
+ * The numeric HTTP status a commercetools failure carries (`httpErrorStatus`, `statusCode` or `status`, on the
+ * value or on the client's `{ body, error }` wrapper), null when it carries none. A network failure carries 0.
+ */
+export const ctErrorStatusOf = (error: unknown): number | null => {
+  for (const part of ctFailureParts(error)) {
+    const status = [part.httpErrorStatus, part.statusCode, part.status].find((value) => typeof value === 'number');
+    if (typeof status === 'number') return status;
+  }
+  return null;
+};
+
+/** ADR-015 (amended by SB3-287): no answer (0), a conflict (409), a rate limit (429) or any server error (5xx). */
+const isRetryableCtStatus = (status: number): boolean =>
+  status === 0 || status === 409 || status === 429 || (status >= 500 && status <= 599);
+
+/**
+ * True when an unknown thrown value is a transient/retryable commercetools failure, so a webhook handler re-raises
+ * it and Stripe redelivers. Centralises the classification so every caller decides identically.
  *
- * WHY THIS INSPECTS STRUCTURED FIELDS, NOT JUST `message`. A real commercetools-SDK error is an `Error`
- * whose human `message` reads "Object <id> has a different version than expected. Expected: 10 - Actual:
- * 12." — it contains NEITHER "ConcurrentModification" NOR "409". Those live on `error.code`
- * (`'ConcurrentModification'`), `error.statusCode`/`error.status` (`409`) and `error.name`. Testing the
- * message alone classified a genuine 409 as terminal and dropped a captured-but-orderless payment
- * (the live repro). So RETRYABLE_CT_ERROR is tested against `code + statusCode + status +
- * httpErrorStatus + name + message` joined together — structured signals and legacy message forms both match.
- * `httpErrorStatus` is where the payments SDK's own errors (e.g. from `getPayment`) carry the HTTP status
- * (added 2026-11-10, ADR-027: a 502/503/429 on that read was classified as permanent). A non-Error value
- * still falls back to its JSON so unknown shapes are not misclassified.
+ * DECIDED BY THE STRUCTURED STATUS, NOT THE TEXT (SB3-287). In order:
+ * 1. An HTTP status on the value or on the client's `{ body, error }` wrapper decides alone: 0, 409, 429 and any
+ *    5xx are retryable, every other status is terminal. The real client rejects a 500 with `statusCode: 500`, a 504
+ *    with `statusCode: 504`, and a network failure (socket reset, connection refused) with a plain object — not an
+ *    Error — whose `error` is `{ code: 'NetworkError', statusCode: 0 }`. The token list knew none of the three, so
+ *    each was answered 200 and a captured payment was left without an order. The status also wins over the message,
+ *    where an id's hex digits can spell 409 or 502 inside a 400.
+ * 2. With no status, a `code` of ConcurrentModification, NetworkError or HttpError (a request timeout, if one is
+ *    configured: an aborted request, no answer), or a network code on the `cause` (where undici puts it — `UND_ERR_SOCKET`,
+ *    `ECONNREFUSED` — and where JSON.stringify never sees it), is retryable.
+ * 3. Only then does the RETRYABLE_CT_ERROR token list run over the text, for a bare string or an unknown shape.
+ *
+ * A real commercetools 409 carries `ConcurrentModification` / 409 on `code` and `statusCode`, never in its message
+ * (the live repro); the payments SDK's own errors (e.g. `getPayment`) carry the status in `httpErrorStatus`
+ * (ADR-027).
  */
 export const isRetryableCtError = (error: unknown): boolean => {
+  const status = ctErrorStatusOf(error);
+  if (status !== null) return isRetryableCtStatus(status);
+
+  const parts = ctFailureParts(error);
+  if (parts.some((part) => typeof part.code === 'string' && RETRYABLE_CT_CODES.has(part.code))) return true;
+  const causeCode = (error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined)?.code;
+  if (typeof causeCode === 'string' && NETWORK_FAILURE_CODE.test(causeCode)) return true;
+
   if (error instanceof Error) {
-    const { name, message, code, statusCode, status, httpErrorStatus } = error as Error & {
-      code?: unknown;
-      statusCode?: unknown;
-      status?: unknown;
-      httpErrorStatus?: unknown;
-    };
-    const haystack = [code, statusCode, status, httpErrorStatus, name, message]
-      .filter((part) => part !== undefined)
-      .join(' ');
+    const { code } = error as Error & { code?: unknown };
+    const haystack = [code, error.name, error.message].filter((part) => part !== undefined).join(' ');
     return RETRYABLE_CT_ERROR.test(haystack);
   }
-  return RETRYABLE_CT_ERROR.test(JSON.stringify(error));
+  return RETRYABLE_CT_ERROR.test(typeof error === 'string' ? error : (JSON.stringify(error) ?? ''));
 };
 
 /**
@@ -220,6 +286,17 @@ export const isTransientStripeError = (error: unknown): boolean => {
     return true;
   }
   return statusCode === 409 || statusCode === 429 || (statusCode !== undefined && statusCode >= 500);
+};
+
+/**
+ * SB3-284: Stripe answers a reused idempotency key whose parameters differ with 400 `idempotency_error`
+ * (stripe-node: `StripeIdempotencyError`). The first request with that key ran, so whatever it created
+ * exists: a caller must resolve it, never treat it as a definite refusal. (The in-flight variant,
+ * 409 `idempotency_key_in_use`, is transient and handled by `isTransientStripeError`.)
+ */
+export const isIdempotencyConflict = (error: unknown): boolean => {
+  const { type, rawType, code } = (error ?? {}) as { type?: string; rawType?: string; code?: string };
+  return type === 'StripeIdempotencyError' || rawType === 'idempotency_error' || code === 'idempotency_error';
 };
 
 /**
@@ -325,6 +402,72 @@ export const redactError = (error: unknown): Record<string, unknown> => {
     seen.add(error);
   }
   return redactErrorValue(error, seen);
+};
+
+// Stripe accepts idempotency keys of up to 255 characters.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+
+/**
+ * Builds the idempotency key of one Stripe write: the operation, the stable ids it acts on and whatever
+ * may legitimately vary, joined with '-'. The refund key, refund-{payment}-{amount}-{sequence}, is the
+ * model, and the keys that were derived before this helper existed (refund, subscription creation, hold)
+ * come out byte-identical.
+ *
+ * `account` is the Stripe account the call is sent to, passed ONLY when it is not the default account.
+ * The default account is never named, so every key a single-account deployment sends is the key it sent
+ * before multi-account existed, with the switch off or on. A non-default account is always named because
+ * Stripe does not document whether keys are scoped per account.
+ *
+ * Stripe refuses a key reused with different parameters, so `parts` must include everything in the
+ * request that may differ between two legitimate requests (see paramsDigest).
+ *
+ * A key longer than Stripe accepts becomes the operation plus a SHA-256 of the full key: still
+ * deterministic, still distinct per input.
+ *
+ * Stripe keeps a key at least 24 hours and replays the first result for it — status code and body, errors
+ * and 500 included — once the endpoint began executing; only a validation failure or a concurrent conflict
+ * is not saved. So a write refused for some inputs is refused again for 24 hours when the same inputs come
+ * back, unless a part of the key moves (for capture and cancel, the authorization's state:
+ * authorizationFingerprint). ADR-030.
+ */
+export const idempotencyKey = (operation: string, parts: ReadonlyArray<string | number>, account?: string): string => {
+  const key = [operation, ...parts, ...(account ? [account] : [])].join('-');
+  return key.length <= MAX_IDEMPOTENCY_KEY_LENGTH
+    ? key
+    : `${operation}-${createHash('sha256').update(key).digest('hex')}`;
+};
+
+/**
+ * A short, stable digest of a request's parameters, for keys whose request carries values the code does
+ * not name one by one (names, addresses, storefront options, configuration). An identical request gets
+ * the same digest and is deduplicated; a request that differs in any parameter gets another key instead
+ * of being refused by Stripe for 24 hours. Undefined fields are dropped by JSON.stringify.
+ */
+export const paramsDigest = (params: unknown): string =>
+  createHash('sha256')
+    .update(JSON.stringify(params ?? null))
+    .digest('hex')
+    .slice(0, 32);
+
+/**
+ * The state of a payment's authorization, for the capture and cancel keys: how many of its Authorization
+ * transactions are Pending, Success and Failure, as `p{n}s{n}f{n}`.
+ *
+ * A count of Authorization transactions would not do: the payments SDK changes a transaction's state in
+ * place (consolidateTransactionChanges matches it by interactionId and emits changeTransactionState), so
+ * Pending -> Success adds none. Initial, the state the payment is created with, is counted in none of the
+ * three, so any move away from it changes the fingerprint.
+ *
+ * Why it is in the key: Stripe replays a refusal for the same key for 24 hours. A capture refused because
+ * the authorization had not completed, or a cancel refused while the payment was mid-flight, must be
+ * retried once the authorization's state moves, not replayed as refused.
+ */
+export const authorizationFingerprint = (
+  transactions: ReadonlyArray<Pick<Transaction, 'type' | 'state'>> = [],
+): string => {
+  const count = (state: string) =>
+    transactions.filter((tx) => tx.type === 'Authorization' && tx.state === state).length;
+  return `p${count('Pending')}s${count('Success')}f${count('Failure')}`;
 };
 
 export const transformVariantAttributes = <T>(attributes?: Attribute[]): T => {

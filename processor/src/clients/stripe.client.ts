@@ -1,13 +1,14 @@
 import Stripe from 'stripe';
+import { createHash } from 'crypto';
 import { getConfig } from '../config/config';
 import { StripeApiError, StripeApiErrorData } from '../errors/stripe-api.error';
 import { log } from '../libs/logger';
 import { redactError } from '../utils';
 
-export const stripeApi = (): Stripe => {
+const createClient = (secretKey: string): Stripe => {
   const properties = new Map(Object.entries(process.env));
   const appInfoUrl = properties.get('CONNECT_SERVICE_URL') ?? 'https://example.com';
-  return new Stripe(getConfig().stripeSecretKey, {
+  return new Stripe(secretKey, {
     apiVersion: getConfig().stripeApiVersion as Stripe.LatestApiVersion,
     appInfo: {
       name: 'Stripe app for Commercetools Connect',
@@ -16,6 +17,25 @@ export const stripeApi = (): Stripe => {
       partner_id: 'pp_partner_c0mmercet00lsc0NNect', // Used by Stripe to identify your connector
     },
   });
+};
+
+// One client per credential set, reused: a client keeps no per-call state, and the account a call acts in
+// travels in that call's request options. Built on first use, never at import, so no module freezes a set.
+let defaultClient: Stripe | undefined;
+const setClients = new Map<string, { fingerprint: string; client: Stripe }>();
+
+/** The client of the default set: the STRIPE_* keys of the environment, as before. */
+export const stripeApi = (): Stripe => (defaultClient ??= createClient(getConfig().stripeSecretKey));
+
+/** The client of a stored credential set. A rotated secret key gets a new client on its next use. */
+export const stripeClientForSet = (set: { ref: string; secretKey: () => string }): Stripe => {
+  const secretKey = set.secretKey();
+  const fingerprint = createHash('sha256').update(secretKey).digest('hex');
+  const cached = setClients.get(set.ref);
+  if (cached?.fingerprint === fingerprint) return cached.client;
+  const client = createClient(secretKey);
+  setClients.set(set.ref, { fingerprint, client });
+  return client;
 };
 
 export const wrapStripeError = (e: unknown): Error => {

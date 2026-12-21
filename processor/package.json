@@ -23,8 +23,8 @@
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "@commercetools-backend/loggers": "27.9.3",
-    "@commercetools/connect-payments-sdk": "1.2.2",
+    "@commercetools-backend/loggers": "27.11.4",
+    "@commercetools/connect-payments-sdk": "1.5.0",
     "@fastify/autoload": "6.3.1",
     "@fastify/cors": "11.2.0",
     "@fastify/formbody": "8.0.2",

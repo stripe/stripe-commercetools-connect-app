@@ -69,6 +69,7 @@ describe('stripe-subscription.service.lifecycle', () => {
   beforeEach(async () => {
     jest.setTimeout(10000);
     jest.resetAllMocks();
+    setupMockConfig({ projectKey: 'test-project-key' });
 
     Stripe.prototype.products = {
       search: jest.fn(),
@@ -96,7 +97,9 @@ describe('stripe-subscription.service.lifecycle', () => {
 
     Stripe.prototype.customers = {
       create: jest.fn(),
-      retrieve: jest.fn(),
+      // SB3-250 (FU-SB3-208-1): the management API checks the saved Stripe customer before listing; in these tests it
+      // is the customer's own (customer_123). The foreign-customer cases are in the multi-account spec.
+      retrieve: jest.fn().mockResolvedValue({ id: 'cus_123', metadata: { ct_customer_id: 'customer_123' } } as never),
       update: jest.fn(),
     } as unknown as Stripe.CustomersResource;
 
@@ -487,28 +490,36 @@ describe('stripe-subscription.service.lifecycle', () => {
       const customerId = 'customer_123';
       const subscriptionId = 'sub_123';
 
-      const spiedGetCustomerSubscriptionsMock = jest
-        .spyOn(StripeSubscriptionService.prototype, 'getCustomerSubscriptions')
-        .mockResolvedValue([{ id: subscriptionId } as Stripe.Subscription]);
+      const spiedFindCustomerSubscriptionsMock = jest
+        .spyOn(
+          StripeSubscriptionService.prototype as unknown as { findCustomerSubscriptions: () => Promise<unknown> },
+          'findCustomerSubscriptions',
+        )
+        .mockResolvedValue([{ target: {}, subscriptions: [{ id: subscriptionId } as Stripe.Subscription] }]);
 
-      await stripeSubscriptionService.validateCustomerSubscription(customerId, subscriptionId);
+      await expect(stripeSubscriptionService.validateCustomerSubscription(customerId, subscriptionId)).resolves.toEqual(
+        {},
+      );
 
-      expect(spiedGetCustomerSubscriptionsMock).toHaveBeenCalledWith(customerId);
+      expect(spiedFindCustomerSubscriptionsMock).toHaveBeenCalledWith(customerId, undefined);
     });
 
     test('should throw error when subscription not found for customer', async () => {
       const customerId = 'customer_123';
       const subscriptionId = 'sub_123';
 
-      const spiedGetCustomerSubscriptionsMock = jest
-        .spyOn(StripeSubscriptionService.prototype, 'getCustomerSubscriptions')
-        .mockResolvedValue([{ id: 'different_sub' } as Stripe.Subscription]);
+      const spiedFindCustomerSubscriptionsMock = jest
+        .spyOn(
+          StripeSubscriptionService.prototype as unknown as { findCustomerSubscriptions: () => Promise<unknown> },
+          'findCustomerSubscriptions',
+        )
+        .mockResolvedValue([{ target: {}, subscriptions: [{ id: 'different_sub' } as Stripe.Subscription] }]);
 
       await expect(stripeSubscriptionService.validateCustomerSubscription(customerId, subscriptionId)).rejects.toThrow(
         `Subscription ${subscriptionId} does not belong to customer ${customerId}`,
       );
 
-      expect(spiedGetCustomerSubscriptionsMock).toHaveBeenCalledWith(customerId);
+      expect(spiedFindCustomerSubscriptionsMock).toHaveBeenCalledWith(customerId, undefined);
     });
   });
 });

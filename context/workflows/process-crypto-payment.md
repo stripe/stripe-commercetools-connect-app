@@ -19,7 +19,7 @@
 | Deposit validation fails / wrong network / under- or over-payment | `payment_intent.payment_failed` → `Authorization/Failure` (transitions the pending auth) | `stripeEventConverter.ts` (`PAYMENT_INTENT__PAYMENT_FAILED`) |
 | Buyer never deposits; PI expires | `payment_intent.canceled` → `Authorization/Failure` + `CancelAuthorization/Success` | `stripeEventConverter.ts` (`PAYMENT_INTENT__CANCELED`) |
 | Wallet has insufficient funds | Stripe's hosted page blocks submission (Pay button disabled); no payment attempt reaches the connector | (Stripe-hosted UI) |
-| CT write fails while handling `processing` | Handler re-throws → webhook responds non-2xx → Stripe retries (no silent divergence) | `stripe-payment.service.ts` |
+| CT write fails while handling `processing` | Handler re-throws → webhook responds non-2xx → Stripe retries | `stripe-payment.service.ts` |
 
 ## Notes
 
@@ -28,3 +28,4 @@
 - Testnet settles in seconds; **mainnet can take minutes** — the `Pending` window is the visible "payment in progress" state in commercetools.
 - The synchronous `/confirmPayments` gate (`updatePaymentIntentStripeSuccessful`) validates the real PI status and writes `Authorization/Pending` for a `processing` PI. For crypto this gate typically does not run: `confirmStripePayment()` redirects the buyer to `crypto.stripe.com` before `confirmPaymentIntent()` is reached, so the webhook path above drives the flow. The sync gate matters for **non-redirect** async settlement (e.g. SEPA/ACH inline).
 - Scope: **one-time payments only**. Recurring crypto (Stripe "Billing with stablecoins") is out of scope.
+- **With multi-account mode on**: the PaymentIntent is created and confirmed on the Stripe account of the cart, and the settlement webhooks (`processing`, `succeeded`, `payment_failed`, `canceled`) arriving at a credential set's endpoint pass the account check before any commercetools write; a mismatch writes nothing and is logged `[STRIPE_ACCOUNT_MISMATCH]`.

@@ -16,9 +16,14 @@ import {
 } from '../dtos/operations/payment-intents.dto';
 import { StatusResponseSchema, StatusResponseSchemaDTO } from '../dtos/operations/status.dto';
 import { StripePaymentService } from '../services/stripe-payment.service';
+import { CartBoundSessionHook } from '../libs/fastify/hooks/cart-bound-session.hook';
+import { inMultiAccountMode, requireThisProject } from './project-scope';
 
 type OperationRouteOptions = {
   sessionHeaderAuthHook: SessionHeaderAuthenticationHook;
+  // Required, no default (ADR-028). With multi-account mode off, GET /config reads no cart, so this hook is its only
+  // cart-binding check; with it on, config() also reads the session's cart.
+  cartBoundSessionHook: CartBoundSessionHook;
   oauth2AuthHook: Oauth2AuthenticationHook;
   jwtAuthHook: JWTAuthenticationHook;
   authorizationHook: AuthorityAuthorizationHook;
@@ -29,7 +34,7 @@ export const operationsRoute = async (fastify: FastifyInstance, opts: FastifyPlu
   fastify.get<{ Reply: ConfigResponseSchemaDTO }>(
     '/config',
     {
-      preHandler: [opts.sessionHeaderAuthHook.authenticate()],
+      preHandler: [opts.sessionHeaderAuthHook.authenticate(), opts.cartBoundSessionHook.authenticate()],
       schema: {
         response: {
           200: ConfigResponseSchema,
@@ -80,6 +85,9 @@ export const operationsRoute = async (fastify: FastifyInstance, opts: FastifyPlu
       preHandler: [
         opts.oauth2AuthHook.authenticate(),
         opts.authorizationHook.authorize('manage_project', 'manage_checkout_payment_intents'),
+        // The SDK hook ignores a scope's project. Refused in multi-account mode, where capture, refund and cancel
+        // reach every configured account; logged and served otherwise (project-scope.ts).
+        requireThisProject(['manage_project', 'manage_checkout_payment_intents'], inMultiAccountMode),
       ],
       schema: {
         params: {

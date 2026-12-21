@@ -22,6 +22,13 @@ immediately"*. That is a different actor, a different network and a different ob
 merchant chose to issue. commercetools agrees: `Chargeback` and `Refund` are separate members of its
 `TransactionType` enum.
 
+**Invariant:** A `charge.refunded` event must never produce a commercetools `Chargeback` transaction. A
+`Chargeback` transaction may only originate from a `charge.dispute.*` event.
+
+**Implementation:** no refund path writes a `Chargeback`: the `CHARGE__REFUNDED` case of
+`processor/src/services/converters/stripeEventConverter.ts` and of `subscriptionEventConverter.ts` returns no
+transaction, and refunds are recorded from the refund events (`StripePaymentService.processStripeRefundEvent`).
+
 ---
 
 ## Rule 2: disputes are not modelled in this connector, by decision
@@ -31,11 +38,12 @@ chargebacks are handled in the Stripe Dashboard.
 
 **Why:** No chargeback or dispute workflow exists in the connector, and disputes stay with the PSP —
 commercetools carries ecommerce and payment statuses, Stripe carries the dispute. Responding to a
-dispute means submitting evidence and tracking deadlines.
+dispute means submitting evidence and tracking deadlines; surfacing the status in commercetools without
+those controls invites a merchant to try to act on it there.
 
-**Invariant:** `enabled_events` in `connectors/actions.ts` contains no `charge.dispute.*` entry.
+**Invariant:** `WEBHOOK_ENABLED_EVENTS` (`clients/stripe-webhook-endpoints.ts`), the `enabled_events` of every endpoint the connector creates or updates, contains no `charge.dispute.*` entry.
 
-**Implementation:** `processor/src/connectors/actions.ts` — the `enabled_events` array.
+**Implementation:** `processor/src/clients/stripe-webhook-endpoints.ts:14-36` — the `WEBHOOK_ENABLED_EVENTS` array (imported by `processor/src/connectors/actions.ts` for the default endpoint).
 
 ---
 
@@ -59,21 +67,33 @@ will fire.
 
 ---
 
-## Rule 4: a failed refund means the money never left
+## Rule 4: a refund that failed means the money never left — a `Failure` transaction alone does not prove it
 
 **What:** A refund that ends `status: failed` returns the charge to its unrefunded state. This is not a
 new payment and not a reversal of a reversal — it means the return never happened.
+
+A `Failure` transaction alone does not prove the money stayed with the merchant. On bank-transfer rails a
+`succeeded` refund the customer's bank returns moves to `requires_action` — recorded `Failure` — and Stripe pays it
+out again once the customer gives new details (`pending`, then `succeeded`); commercetools cannot go back from
+`Failure` to `Pending`, so it reads `Failure` for that whole window.
 
 **Why:** A failed refund leaves the charge reading `amount_refunded: 0`, `refunded: false`,
 `status: succeeded`, while the refund object itself carries `status: failed` — the shopper paid and was
 not refunded.
 
-**Behaviour:** The `refund.updated` / `refund.failed` handler writes a matching `Refund/Failure`, with
-the refund's own id as `interactionId`, for a refund that later failed. commercetools transactions are
-append-only; the pair is the record, and a consumer summing refunds must net them.
+**Invariant:** The connector records each refund as one `Refund` transaction whose `interactionId` is the refund's
+own id, and its state is the refund's: a refund that failed — or that the customer's bank returned after succeeding —
+reads `Failure`. The transaction's state changes in place (the payments SDK matches it by type and refund id, and
+commercetools allows `Success → Failure` and `Failure → Success`).
 
-**Implementation:** `processor/src/services/stripe-payment.service.ts` —
-`processStripeEventRefundFailed`, reached from the `refund.updated` / `refund.failed` route branch.
+`refundPayment` never issues a refund while a `Failure` refund of the same payment is `pending`, `requires_action` or
+`succeeded` in Stripe: it answers `rejected` and logs `[STRIPE_REFUND_STILL_OPEN]`, and `reversePayment` goes through
+the same path.
+
+**Implementation:** `processor/src/services/stripe-payment.service.ts` — `processStripeRefundEvent` and
+`refundTransactionState`, reached from the `refund.created` / `refund.updated` / `refund.failed` route branch.
+`refundPayment` writes the Refund transaction too: it records the refund from the `refunds.create` answer, and before
+issuing one, `refundStillOpenInStripe` refuses it and records as `Success` a `Failure` refund Stripe already paid.
 
 > **A refund that failed cannot simply be retried.** Stripe rejects a second attempt to refund the same
 > charge.

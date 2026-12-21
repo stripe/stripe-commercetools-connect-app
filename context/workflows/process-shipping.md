@@ -44,13 +44,13 @@ Stripe ECE               Processor (StripeShippingService)               CT
      |<---------------------------|                                        |
 ```
 
-An `unfreezeCart()` failure is logged and rethrown, so the request fails before the address is written (`stripe-shipping.service.ts:43-49`).
+An `unfreezeCart()` failure is logged and rethrown, so the request fails before the address is written (`stripe-shipping.service.ts:44-50`).
 
 ### Steps detail
 
 1. Load CT cart from context
 2. Check `isCartFrozen(cart)` — store the frozen state
-3. If frozen: `unfreezeCart()` — a failure is logged and rethrown, so the request fails (`stripe-shipping.service.ts:43-49`)
+3. If frozen: `unfreezeCart()` — a failure is logged and rethrown, so the request fails (`stripe-shipping.service.ts:44-50`)
 4. `updateShippingAddress(cart, address)` — sets the new address on the CT cart
 5. `getShippingMethodsFromCart()` — fetches CT shipping methods valid for that address
 6. If no methods found → throw `'No shipping methods found for the given address.'` (Stripe shows error in payment sheet)
@@ -99,7 +99,7 @@ Stripe ECE                    Processor                                  CT
      |<---------------------------|                                        |
 ```
 
-An `unfreezeCart()` failure is logged and rethrown, so the request fails before the rate is written (`stripe-shipping.service.ts:122-128`).
+An `unfreezeCart()` failure is logged and rethrown, so the request fails before the rate is written (`stripe-shipping.service.ts:126-132`).
 
 Returns `{ lineItems }` only (no `shippingRates` — the list does not change, only the selection).
 

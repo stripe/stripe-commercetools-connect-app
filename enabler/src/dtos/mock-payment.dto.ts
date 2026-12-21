@@ -70,6 +70,8 @@ export const ConfigElementResponseSchema = Type.Object({
 export const ConfigResponseSchema = Type.Object({
   environment: Type.String(),
   publishableKey: Type.String(),
+  /** Present only when the cart pays into a connected account of a platform: passed to loadStripe. */
+  stripeAccount: Type.Optional(Type.String()),
 });
 
 export const CustomerResponseSchema = Type.Object({

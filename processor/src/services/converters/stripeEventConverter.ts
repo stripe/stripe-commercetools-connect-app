@@ -5,6 +5,7 @@ import { PaymentStatus, StripeEvent, StripeEventUpdatePayment } from '../types/s
 import { PaymentTransactions } from '../../dtos/operations/payment-intents.dto';
 import { wrapStripeError } from '../../clients/stripe.client';
 import { METADATA_PAYMENT_ID_FIELD } from '../../constants';
+import { fromStripeAmount } from '../../stripe-amount';
 
 export class StripeEventConverter {
   public convert(opts: Stripe.Event): StripeEventUpdatePayment {
@@ -117,20 +118,11 @@ export class StripeEventConverter {
           },
         ];
       case StripeEvent.CHARGE__REFUNDED:
-        return [
-          {
-            type: PaymentTransactions.REFUND,
-            state: PaymentStatus.SUCCESS,
-            amount: this.populateAmount(event),
-            interactionId: paymentIntentId,
-          },
-          {
-            type: PaymentTransactions.CHARGE_BACK,
-            state: PaymentStatus.SUCCESS,
-            amount: this.populateAmount(event),
-            interactionId: paymentIntentId,
-          },
-        ];
+        // No transaction (ADR-034). A refund is recorded from refund.created / refund.updated, which name the refund,
+        // its own amount and its status. charge.refunded names only the charge's running total, and a refund is
+        // never a Chargeback: a Chargeback comes only from a dispute, which this connector does not model
+        // (business-rules/refunds-and-disputes.md Rules 1-2).
+        return [];
       case StripeEvent.CHARGE__SUCCEEDED:
         if (event.data.object.captured) return [];
         return [
@@ -156,7 +148,7 @@ export class StripeEventConverter {
           {
             type: PaymentTransactions.AUTHORIZATION,
             state: PaymentStatus.PENDING,
-            amount: { centAmount: pi.amount, currencyCode: pi.currency.toUpperCase() },
+            amount: { centAmount: fromStripeAmount(pi.amount, pi.currency), currencyCode: pi.currency.toUpperCase() },
             interactionId: paymentIntentId,
           },
         ];
@@ -164,14 +156,14 @@ export class StripeEventConverter {
       case StripeEvent.PAYMENT_INTENT__REQUIRED_ACTION: {
         // Bank transfer awaiting funds. populateAmount() must NOT be reused here: it reads
         // `amount_received`, which is 0 until the wire lands, so it would book a 0-cent
-        // authorization. `pi.amount` is the full intended amount, taken verbatim as integer
-        // cents from Stripe — no arithmetic is performed on this value.
+        // authorization. `pi.amount` is the full intended amount, converted from Stripe units to
+        // commercetools units (only ISK/UGX differ, SB3-285).
         const pi = event.data.object as Stripe.PaymentIntent;
         return [
           {
             type: PaymentTransactions.AUTHORIZATION,
             state: PaymentStatus.PENDING,
-            amount: { centAmount: pi.amount, currencyCode: pi.currency.toUpperCase() },
+            amount: { centAmount: fromStripeAmount(pi.amount, pi.currency), currencyCode: pi.currency.toUpperCase() },
             interactionId: paymentIntentId,
           },
         ];
@@ -202,7 +194,7 @@ export class StripeEventConverter {
     }
 
     return {
-      centAmount: centAmount,
+      centAmount: fromStripeAmount(centAmount, data.currency),
       currencyCode: data.currency.toUpperCase(),
     };
   }

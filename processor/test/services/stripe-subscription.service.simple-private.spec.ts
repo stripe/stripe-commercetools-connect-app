@@ -68,8 +68,8 @@ describe('StripeSubscriptionService - Simple Private Method Tests', () => {
 
       expect(service.handleSubscriptionPaymentAddToOrder.length).toBe(5);
       expect(service.handleSubscriptionPaymentCreateNewOrder.length).toBe(3);
-      expect(service.createCartFromOrder.length).toBe(3);
-      expect(service.createNewCartFromOrder.length).toBe(3);
+      expect(service.createCartFromOrder.length).toBe(4);
+      expect(service.createNewCartFromOrder.length).toBe(4);
     });
   });
 

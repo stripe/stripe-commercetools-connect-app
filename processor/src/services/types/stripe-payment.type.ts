@@ -7,6 +7,7 @@ import {
   TransactionData,
 } from '@commercetools/connect-payments-sdk';
 import { PSPInteraction } from '@commercetools/connect-payments-sdk/dist/commercetools/types/payment.type';
+import type { StripeTarget } from '../credentials/account-resolver';
 
 export interface StripePaymentServiceOptions {
   ctCartService: CommercetoolsCartService;
@@ -40,21 +41,21 @@ export enum StripeEvent {
   PAYMENT_INTENT__PAYMENT_FAILED = 'payment_intent.payment_failed',
   PAYMENT_INTENT__PARTIALLY_FUNDED = 'payment_intent.partially_funded',
   CUSTOMER_CASH_BALANCE_TRANSACTION__CREATED = 'customer_cash_balance_transaction.created',
+  /**
+   * Reports the charge's running total (`amount_refunded`), not which refund happened, and fires when a Refund is
+   * CREATED, not when it settles. It writes nothing since ADR-034: the refund.* events below own the Refund
+   * transaction. Still registered and answered, so an endpoint that sends it is not failing deliveries.
+   */
   CHARGE__REFUNDED = 'charge.refunded',
   /**
-   * Terminal outcome of a refund, and the ONLY place some rails report it.
-   *
-   * `charge.refunded` fires when the Refund object is CREATED, which for an instant rail is also when
-   * it succeeds — so treating the two as one thing worked for cards and hid a hole everywhere else.
-   * Measured 2026-08-05: refunding a bank-transfer PaymentIntent returns `status: 'pending'`, because
-   * the money has to travel back over the banking network. The connector wrote Refund/Success at that
-   * moment and had no path to ever correct it, so a refund that later failed stayed recorded as
-   * successful forever.
-   *
-   * refund.updated carries the transition out of pending (to succeeded, failed or canceled);
-   * refund.failed fires specifically on failure. Both are registered because Stripe emits failure on
-   * both channels and the redundancy is free — the handler is idempotent on refund id + status.
+   * The owners of the Refund transaction (ADR-034). Each names ONE refund — its own `re_` id, its own amount and its
+   * status — so each refund is one transaction whose state follows the refund: created `pending` (or
+   * `requires_action`) → `succeeded`, `failed` or `canceled`; and a succeeded refund that the customer's bank sends
+   * back returns to `requires_action`. Measured 2026-08-05: a card refund is created `succeeded`, a bank-transfer
+   * refund `pending`, and refund.updated carries the terminal status on both rails. refund.failed fires on failure
+   * as well; the handler reads the refund's current state, so the redundancy is harmless.
    */
+  REFUND__CREATED = 'refund.created',
   REFUND__UPDATED = 'refund.updated',
   REFUND__FAILED = 'refund.failed',
   CHARGE__CAPTURED = 'charge.captured',
@@ -89,4 +90,6 @@ export interface CreateOrderProps {
   /** When set, the order is created pinned to this exact cart version (optimistic-locking guard).
    *  Omitted by callers that don't need snapshot pinning (e.g. subscription flows) → legacy re-read. */
   expectedVersion?: number;
+  /** The account of the PaymentIntent and the Subscription the order id is written to. Absent: the default target. */
+  target?: StripeTarget;
 }

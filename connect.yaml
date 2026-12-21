@@ -39,7 +39,7 @@ deployAs:
           description: Stripe capture method (example - manual|automatic).
           default: automatic
         - key: STRIPE_PAYMENT_FLOW
-          description: 'Optional. Stripe Elements initialization strategy - deferred|pi_first. Unset means deferred, which creates Elements with mode/amount/currency and the PaymentIntent at submit time. pi_first creates the PaymentIntent before the Element mounts and initializes Elements with its clientSecret, which bank transfers (customer_balance) and BLIK need. The frontend now does this - but STILL DO NOT SET pi_first, for two reasons that are both open and neither of which is a frontend gap. FIRST, opening the payment page is now enough to create a PaymentIntent, create a commercetools Payment and FREEZE THE CART, before the shopper picks a method or clicks anything. There is no unfreeze-on-abandonment path, and a storefront that clears a non-Active cart will empty the basket when the shopper returns. PaymentIntent creation has no deterministic idempotency key, so any remount orphans the previous PaymentIntent and CT Payment. SECOND, confirmation validates the PaymentIntent amount against a snapshot taken when it was created, never against the cart current total - under pi_first that window is the whole page lifetime, and the shipping-methods endpoints can change the total inside it, so a cart can be paid at less than it is worth. Also live regardless of the above: pi_first DISCARDS a per-cart rule setupFutureUsage on the PaymentIntent, so a rule combining flowType pi_first with setupFutureUsage loses that mandate, and a pi_first cart shows and saves NO saved payment methods at all. Per-cart override - flowType in STRIPE_PAYMENT_BEHAVIOR_RULES. An invalid value does not abort startup - it is reported to the deploy log and falls back to deferred, which also means bank transfers and BLIK stop rendering, so check that log after changing this. Blank reads as unset.'
+          description: 'Optional. Stripe Elements initialization strategy - deferred|pi_first. Unset means deferred. pi_first creates the PaymentIntent before the Element mounts and initializes Elements with its clientSecret, which bank transfers (customer_balance) and BLIK need. Do not set pi_first. An invalid value does not abort startup - it is reported to the deploy log and falls back to deferred, which also disables bank transfers and BLIK. Per-cart override - flowType in STRIPE_PAYMENT_BEHAVIOR_RULES.'
         - key: STRIPE_PAYMENT_BEHAVIOR_RULES
           description: 'Optional JSON map of cart country or commercetools store key to payment behavior overrides. Contains exceptions only - the flat variables above are always the default and there is no wildcard key. Each rule may set flowType ("deferred"|"pi_first"), captureMethod ("automatic"|"automatic_async"|"manual"), setupFutureUsage ("off_session"|"on_session"|""|"none"|"null"|"undefined") and euBankTransferCountry ("DE"|"FR"|"IE"|"NL"). Malformed JSON or a rule that is not an object aborts startup, because there is no per-field fallback for those and every market would silently lose its rule at once. An unknown field or an invalid VALUE does not abort - it is reported to the deploy log and ignored, so that one setting falls back to its default and the rest of the configuration, and the deployment, survive a typo. Example - {"DE":{"captureMethod":"automatic","euBankTransferCountry":"DE"},"MX":{"captureMethod":"manual"}} BANK TRANSFERS - there is deliberately no enable flag here, and there used to be one. Whether bank transfer is offered at all is a Stripe Dashboard payment-method setting for the whole account; whether the widget can render it is STRIPE_PAYMENT_FLOW pi_first. This map only resolves the two conflicts the Dashboard cannot see. FIRST, captureMethod - manual capture and an off_session/on_session setupFutureUsage each remove customer_balance from the methods Stripe resolves, so a merchant running manual capture globally enables bank transfer in one market by giving that market captureMethod "automatic". automatic_async works too. SECOND, euBankTransferCountry - purely optional, and it chooses which of your bank accounts a EUR shopper is told to wire funds to. Omit it and Stripe shows an Irish IBAN, which works for every eurozone shopper because SEPA is a single payment area; set it to show a local IBAN instead, normally to spare the buyer cross-border fees. It applies to EUR carts only and is ignored elsewhere, so one store-key rule spanning several currencies is safe. Neither field is needed by a merchant already on the default automatic capture - for them STRIPE_PAYMENT_FLOW and the Dashboard are the whole configuration.'
         - key: STRIPE_WEBHOOK_ID
@@ -63,6 +63,12 @@ deployAs:
         - key: MERCHANT_RETURN_URL
           description: Merchant return URL
           required: true
+        - key: STRIPE_ACCEPTED_PROCESSOR_URLS
+          description: 'Optional. Comma-separated processor URLs accepted as a session processorUrl besides this deployment URL - set it when you serve the processor behind your own domain (example - https://payments.example.com). A session whose processorUrl is neither this deployment nor listed here gets 401; a session without processorUrl passes this URL check (it must then pass the STRIPE_ACCEPTED_APPLICATION_KEYS check when that key is set).'
+        - key: STRIPE_ACCEPTED_APPLICATION_KEYS
+          description: 'Recommended. Comma-separated commercetools applicationKeys whose sessions this deployment serves (your storefront applicationKey, example - my-storefront). When set, the applicationKey of a session, when it has one, must be listed here (even if its processorUrl is accepted); a session without one must carry a processorUrl this deployment accepts - any other session gets 401 on all session routes. When not set, that check is off - a session of another application that declares no processorUrl is served - and post-deploy prints a warning naming this key.'
+        - key: STRIPE_ACCEPTED_PAYMENT_INTERFACES
+          description: 'Optional. Comma-separated paymentInterface names your sessions carry besides stripe (example - stripe-eu). A session whose paymentInterface is neither stripe nor listed here gets 401 on all session routes; a session without one is served and its Payment gets stripe. A Payment counts as created by this connector only under stripe or a name listed here. Before upgrading, add every custom paymentInterface your sessions carry.'
         - key: STRIPE_COLLECT_BILLING_ADDRESS
           description: Stripe collect billing address information in Payment Element (example - 'auto' | 'never' | 'if_required').
           default: 'auto'
@@ -74,7 +80,10 @@ deployAs:
           description: Enable automatic price synchronization for subscriptions (true|false). When true, prices are synchronized before invoice creation. When false, prices are updated after payment for next billing cycle.
           default: 'false'
         - key: STRIPE_ENABLE_MULTI_OPERATIONS
-          description: Enable multicapture and multirefund support (true|false). When enabled, allows multiple partial captures and multiple refunds on payments. IMPORTANT - Requires multicapture to be enabled in your Stripe account.
+          description: Enable multicapture support (true|false). When enabled, allows multiple partial captures on payments. Refunds, one or several, are recorded whatever this setting. IMPORTANT - Requires multicapture to be enabled in your Stripe account.
+          default: 'false'
+        - key: STRIPE_MULTI_ACCOUNT_ENABLED
+          description: 'Optional, default false. false keeps one Stripe account, configured by the STRIPE_* keys, exactly as before. true turns on multi-account mode - each store is charged in the Stripe account its routing entry names, from credential sets the connector stores encrypted in commercetools Custom Objects; a store with no routing entry is refused unless the default-account option is on (set through the admin endpoint), and then it is charged in the account of the STRIPE_* keys, which stays the default account. true requires STRIPE_CREDENTIALS_MASTER_KEY (startup aborts if it is missing or malformed) and the manage_key_value_documents scope on CTP_CLIENT_ID. Any value other than true or false aborts startup.'
           default: 'false'
         - key: CT_CUSTOM_TYPE_LAUNCHPAD_PURCHASE_ORDER_KEY
           description: Custom type key for launchpad purchase order number.
@@ -84,6 +93,9 @@ deployAs:
           description: Custom type key for Stripe customer ID.
           required: true
           default: 'payment-connector-stripe-customer-id'
+        - key: CT_CUSTOM_TYPE_STRIPE_TRANSACTION_KEY
+          description: 'Optional. Custom type key for the Stripe account recorded on a payment initial transaction. Created by post-deploy only when STRIPE_MULTI_ACCOUNT_ENABLED is true.'
+          default: 'payment-connector-stripe-transaction'
         - key: CT_CUSTOM_TYPE_SUBSCRIPTION_LINE_ITEM_KEY
           description: Custom type key for subscription line item.
           required: true
@@ -97,7 +109,7 @@ deployAs:
           description: commercetools client secret.
           required: true
         - key: CTP_CLIENT_ID
-          description: commercetools client ID with manage_payments, manage_orders, view_sessions, view_api_clients, manage_checkout_payment_intents, introspect_oauth_tokens, manage_types and view_types scopes
+          description: commercetools client ID with manage_payments, manage_orders, view_sessions, view_api_clients, manage_checkout_payment_intents, introspect_oauth_tokens, manage_types and view_types scopes, plus manage_key_value_documents when STRIPE_MULTI_ACCOUNT_ENABLED is true
           required: true
         - key: STRIPE_SECRET_KEY
           description: Stripe secret key (example - sk_*****).
@@ -105,3 +117,5 @@ deployAs:
         - key: STRIPE_WEBHOOK_SIGNING_SECRET
           description: Stripe Webhook signing secret  (example - whsec_*****).
           required: true
+        - key: STRIPE_CREDENTIALS_MASTER_KEY
+          description: 'Required only when STRIPE_MULTI_ACCOUNT_ENABLED is true. Encrypts the Stripe secrets of every credential set the connector stores in commercetools. Format - v1:<base64 of 32 random bytes>; generate it as docs/multi-account/security.md shows (straight to your clipboard, never on screen); spaces around the colon and the comma are ignored. To rotate, put the new key first and keep the old one - v2:<new>,v1:<old>. It is a random key, not a password - the connector encrypts with it. A missing or malformed value fails the deploy at post-deploy; the log names the entry, never its value. A secured value is never shown again once saved - keep a copy in your secrets manager. Without it, the stored sets, routing and rules no longer verify and must be loaded again (docs/multi-account/security.md).'

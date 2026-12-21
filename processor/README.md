@@ -383,16 +383,6 @@ $ npm run connector:pre-undeploy
 
 Setup correct environment variables: check `processor/src/config/config.ts` for default values.
 
-Make sure commercetools client credentials have at least the following permissions:
-
-* `manage_payments`
-* `manage_checkout_payment_intents`
-* `view_sessions`
-* `introspect_oauth_tokens`
-* 'view_api_clients'
-* 'manage_orders'
-* 'manage_types'
-
 ```
 npm run dev
 ```
@@ -655,10 +645,10 @@ This section provides a comprehensive reference for all environment variables us
   - See: [Apple Pay Domain Association](https://stripe.com/files/apple-pay/apple-developer-merchantid-domain-association)
 
 #### Advanced Payment Features
-- **`STRIPE_ENABLE_MULTI_OPERATIONS`**: Enable multicapture and multirefund support
+- **`STRIPE_ENABLE_MULTI_OPERATIONS`**: Enable multicapture support (refunds do not depend on it)
   - Values: `true` | `false`
   - Default: `false` (disabled)
-  - **When enabled**: Activates both multicapture and multirefund features
+  - **When enabled**: Activates multicapture
   - **When disabled**: Standard single-capture payment processing
   - **Requirements**:
     - Your Stripe account must have multicapture enabled
@@ -676,7 +666,6 @@ This section provides a comprehensive reference for all environment variables us
   - Default: `false`
   - **When enabled**: Subscription prices sync with commercetools before each invoice
   - **When disabled**: Price updates apply to next billing cycle
-  - See: [Subscription Price Synchronization Documentation](./docs/subscription-price-synchronization.md)
 
 #### General Configuration
 - **`MERCHANT_RETURN_URL`**: Return URL for payment confirmation
@@ -726,7 +715,7 @@ STRIPE_WEBHOOK_SIGNING_SECRET=whsec_***
 
 #### With Multicapture Support
 ```bash
-# Enable multicapture and multirefund
+# Enable multicapture
 STRIPE_ENABLE_MULTI_OPERATIONS=true
 STRIPE_CAPTURE_METHOD=manual
 
@@ -801,11 +790,20 @@ Authorization: Bearer <oauth token with manage_sessions scope>
     }
   },
   "metadata": {
+    "applicationKey": "<your storefront's commercetools applicationKey, listed in STRIPE_ACCEPTED_APPLICATION_KEYS>",
     "allowedPaymentMethods": ["card", "ideal", ...],
-    "paymentInterface"?: "<payment interface that will be set on payment method info https://docs.commercetools.com/api/projects/payments#ctp:api:type:PaymentMethodInfo>"
+    "paymentInterface"?: "<payment interface set on the payment method info, https://docs.commercetools.com/api/projects/payments#ctp:api:type:PaymentMethodInfo; stripe, or a name listed in STRIPE_ACCEPTED_PAYMENT_INTERFACES>"
   }
 }
 ```
+
+The processor checks whom a session was issued for. When the deployment sets `STRIPE_ACCEPTED_APPLICATION_KEYS`,
+a session's `applicationKey`, when it has one, must be listed there — even if its `processorUrl` is accepted; a session
+without one must carry a `processorUrl` this deployment accepts (its `CONNECT_SERVICE_URL` or an entry of
+`STRIPE_ACCEPTED_PROCESSOR_URLS`). Any other session gets `401 Session was not issued for this processor`. A session
+that sends `processorUrl` must send one of those URLs. A session that sends `paymentInterface` must send `stripe` or a
+name listed in `STRIPE_ACCEPTED_PAYMENT_INTERFACES`; any other one gets the same `401`. Without one, the Payment gets
+`stripe`.
 
 Afterwards, session ID can be obtained from the response, which is necessary to be put as `x-session-id` inside the request header when sending requests to endpoints such as `/operations/config` and `/operations/payments`.
 
@@ -875,7 +873,7 @@ The following backend environment variables can be overridden by `stripeConfig`:
 | `STRIPE_APPEARANCE_EXPRESS_CHECKOUT` | `stripeConfig.elements.appearance` | Express Checkout appearance/theme |
 | `STRIPE_LAYOUT` | `stripeConfig.elements.layout` | Payment Element layout (accordion/tabs) |
 | `STRIPE_COLLECT_BILLING_ADDRESS` | `stripeConfig.elements.collectBillingAddress` | Billing address collection mode |
-| Payment method options | `stripeConfig.paymentIntent.paymentMethodOptions` | Payment method-specific options (PIX, Boleto, etc.) |
+| Payment method options | `stripeConfig.paymentIntent.paymentMethodOptions` | `pix.expires_after_seconds` and `boleto.expires_after_days` only; does not override a backend value |
 
 ### Example: Overriding Backend Configuration
 
@@ -916,13 +914,15 @@ const enabler = new Enabler({
 
 ### Payment Method Options
 
-Payment method options can be specified in three ways (in order of precedence):
+A storefront can set two payment method options, through `stripeConfig.paymentIntent.paymentMethodOptions` in the
+Enabler or directly in the `POST /payments` request body:
 
-1. **`stripeConfig.paymentIntent.paymentMethodOptions`** (Enabler) - Highest priority
-2. **`POST /payments` request body** - Medium priority
-3. **Backend defaults** - Lowest priority (fallback)
+- `pix.expires_after_seconds` (number)
+- `boleto.expires_after_days` (number)
 
-This allows maximum flexibility: use `stripeConfig` for global frontend overrides, `POST /payments` for per-payment customization, or rely on backend defaults.
+The processor ignores any other option, or a value that is not a number, and logs a warning with its name. The request
+still succeeds. Backend defaults are never replaced. Capture and saved-payment-method policies are set on the server
+only: `STRIPE_CAPTURE_METHOD`, `STRIPE_SAVED_PAYMENT_METHODS_CONFIG`, `STRIPE_ENABLE_MULTI_OPERATIONS`, or a payment rule.
 
 ## APIs
 The processor exposes the following endpoints to execute various operations with the Stripe platform:
@@ -971,7 +971,7 @@ N/A
 #### Endpoint (POST)
 `POST /payments`
 
-This endpoint allows you to specify payment method options in the request body, enabling per-payment customization of payment method behavior (e.g., PIX expiration times, Boleto settings, multicapture configurations).
+This endpoint allows you to specify payment method options in the request body, enabling per-payment customization of payment method behavior (PIX and Boleto expiration).
 
 #### Request Body
 ```json
@@ -987,7 +987,7 @@ This endpoint allows you to specify payment method options in the request body, 
 }
 ```
 
-- **`paymentMethodOptions`** (optional): Payment method-specific options. These options are merged with backend defaults and any options specified via `stripeConfig` in the Enabler (frontend options take precedence).
+- **`paymentMethodOptions`** (optional): Only `pix.expires_after_seconds` and `boleto.expires_after_days`, each a number, are applied; any other option is ignored with a warning in the processor log.
 
 #### Response Parameters
 Same as `GET /payments` endpoint:
@@ -1001,7 +1001,7 @@ Same as `GET /payments` endpoint:
 - **Use `GET /payments`**: When you want to use backend configuration defaults and don't need to customize payment method options per payment.
 - **Use `POST /payments`**: When you need to specify payment method options for a specific payment (e.g., custom PIX expiration, Boleto settings) without using `stripeConfig` in the Enabler.
 
-**Note**: Payment method options can also be specified via the `stripeConfig.paymentIntent.paymentMethodOptions` option in the Enabler. When both are provided, the Enabler's `stripeConfig` takes precedence over the `POST /payments` request body.
+**Note**: Payment method options can also be specified via the `stripeConfig.paymentIntent.paymentMethodOptions` option in the Enabler. The Enabler sends it in this same request body.
 
 ### Confirm the Payment Intent to commercetools
 
@@ -1026,7 +1026,7 @@ This endpoint creates a new [payment intent](https://docs.stripe.com/api/payment
 ### Webhook Listener
 
 The webhook listener receives events from your Stripe account as they occur, allowing your integration to automatically execute actions accordingly. By registering webhook endpoints in your Stripe account, you enable Stripe to send [Event objects](https://docs.stripe.com/api/events) as part of POST requests to the registered webhook endpoint hosted by your application.
-The available webhooks are configured on the `post-deploy.ts` file, and more webhook event can be added in the method `updateWebhookEndpoint`.
+The events are listed in `WEBHOOK_ENABLED_EVENTS` (`src/clients/stripe-webhook-endpoints.ts`). On every deploy, post-deploy adds any missing one to the endpoint named by `STRIPE_WEBHOOK_ID` and fails the deploy if it cannot (`ensureDefaultWebhookEndpoint`). Without `STRIPE_WEBHOOK_ID` it only warns: subscribe your endpoint to every event below yourself — without `refund.created`, `refund.updated` and `refund.failed` no refund is recorded.
 The conversion of the Payment webhook event to a transaction is converted in the `/src/services/converters/stripeEventConverter.ts` file.
 The conversion of the Subscription webhook event to a transaction is converted in the `/src/services/converters/subscriptionEventConverter.ts` file.
 
@@ -1034,9 +1034,9 @@ The following webhooks currently supported and transformed to different payment 
 
 - **payment_intent.canceled**: Modified the payment transaction Authorization to Failure and create a payment transaction CancelAuthorization: Success
 - **payment_intent.succeeded**: Creates a payment transaction Charge: Success. Create the order from the cart that has the payment referenced.
-- **payment_intent.requires_action**: Logs the information in the connector app inside the Processor logs.
 - **payment_intent.payment_failed**: Modify the payment transaction Authorization to Failure.
-- **charge.refunded**: Create a payment transaction Refund to Success, and a Chargeback to Success.
+- **refund.created** / **refund.updated** / **refund.failed**: One payment transaction Refund per refund, keyed by the refund id (`re_…`), at the refund's own amount; Pending until Stripe reports it succeeded, then Success, or Failure if it fails, is canceled or is returned by the customer's bank. No Chargeback is written.
+- **charge.refunded**: Received; writes nothing.
 - **charge.succeeded**: If the charge is not captured, create the payment transaction to Authorization:Success and update the payment method type that was used to pay.
 - **charge.captured**: Logs the information in the connector app inside the Processor logs.
 - **invoice.paid**: Processes subscription payments when invoices are paid.
@@ -1181,7 +1181,7 @@ Private endpoint called by Checkout frontend to support various payment update r
 ```
 The actions array must contain exactly one action of the following types:
 - **capturePayment**: Captures an authorized payment with the specified amount
-- **refundPayment**: Issues a refund for a captured payment with the specified amount
+- **refundPayment**: Issues a refund for a captured payment with the specified amount. The refund is recorded on the payment as soon as Stripe accepts it: check the payment's Refund transactions before retrying a request whose response was lost. While a refund recorded as `Failure` is still open in Stripe (a bank-returned refund being paid out again), every new refund of that payment is `rejected` and nothing is sent, logged as `[STRIPE_REFUND_STILL_OPEN]`: cancel the open refund in Stripe (`requires_action` only), wait for it to settle, or refund from the Stripe Dashboard.
 - **cancelPayment**: Cancels an authorized payment
 
 #### Response Parameters
@@ -1262,7 +1262,7 @@ Session authentication required.
 
 ### Stripe Subscription Management API
 
-This API provides endpoints for managing Stripe subscriptions within commercetools. To access these endpoints, you need a valid OAuth2 bearer token with the appropriate scopes (`manage_project` and `manage_subscriptions`). The API is accessible through the processor URL exposed by the commercetools installed connector, with the base path `/subscription-api/`. All requests must include the Authorization header with the format `Authorization: Bearer <your-oauth-token>`.
+This API provides endpoints for managing Stripe subscriptions within commercetools. To access these endpoints, you need a valid OAuth2 bearer token. The API is accessible through the processor URL exposed by the commercetools installed connector, with the base path `/subscription-api/`. All requests must include the Authorization header with the format `Authorization: Bearer <your-oauth-token>`.
 
 #### Get Customer Subscriptions
 Retrieves all subscriptions associated with a specific customer.
@@ -1271,7 +1271,7 @@ Retrieves all subscriptions associated with a specific customer.
 `GET /subscription-api/:customerId`
 
 ##### Authentication
-OAuth2 authentication with "manage_project" and "manage_subscriptions" scopes.
+OAuth2 authentication.
 
 ##### Example Request
 ```bash
@@ -1328,7 +1328,7 @@ Cancels a specific subscription for a customer.
 `DELETE /subscription-api/:customerId/:subscriptionId`
 
 ##### Authentication
-OAuth2 authentication with "manage_project" and "manage_subscriptions" scopes.
+OAuth2 authentication.
 
 ##### Example Request
 ```bash
@@ -1363,7 +1363,7 @@ Updates a specific subscription with new product variants, prices, and configura
 `POST /subscription-api/:customerId`
 
 ##### Authentication
-OAuth2 authentication with "manage_project" and "manage_subscriptions" scopes.
+OAuth2 authentication.
 
 ##### Use Cases
 The `updateSubscription` method handles various subscription update scenarios:
@@ -1451,7 +1451,7 @@ Updates a specific Stripe subscription related to a customer, according to the S
 `POST /subscription-api/advanced/:customerId`
 
 ##### Authentication
-OAuth2 authentication with "manage_project" and "manage_subscriptions" scopes.
+OAuth2 authentication.
 
 ##### Use Cases
 The `patchSubscription` method handles Stripe subscription update scenarios not covered by the `updateSubscription` method, but lacks the consistency mechanism between systems of the latter. 
@@ -1490,11 +1490,11 @@ curl -X POST "https://your-connector-url/subscription-api/advanced/customer-1234
 
 ### Express Checkout methods
 
-The Express Checkout methods handle shipping information updates while managing cart state appropriately. Carts are automatically frozen after PaymentIntent or Subscription creation to prevent modifications during payment processing. During Express Checkout operations, frozen carts are temporarily unfrozen to allow shipping updates, then re-frozen to maintain cart integrity.
+The Express Checkout methods handle shipping information updates while managing cart state appropriately. Carts are automatically frozen after Subscription creation to prevent modifications during payment processing. During Express Checkout operations, frozen carts are temporarily unfrozen to allow shipping updates, then re-frozen to maintain cart integrity.
 
 #### Cart State Management
 
-- **Frozen Carts**: Carts are frozen after payment or subscription creation to prevent modifications (products, quantities, discounts, addresses, shipping)
+- **Frozen Carts**: Carts are frozen after subscription creation to prevent modifications (products, quantities, discounts, addresses, shipping)
 - **Temporary Unfreezing**: During Express Checkout shipping operations, frozen carts are temporarily unfrozen to allow address and shipping method updates
 - **Automatic Re-freezing**: After shipping updates complete, carts are automatically re-frozen to maintain protection during payment flow
 - **Cancellation Handling**: When Express Checkout is cancelled, the cart remains unfrozen to allow users to modify the cart
@@ -1563,8 +1563,3 @@ Cart session authentication required.
 ##### Response Parameters
 - **shippingRates**: Array of shipping rates for the selected address.
 - **lineItems**: Name and price of the selected line items and shipping cost.
-
-## Additional Documentation
-
-For comprehensive information about subscription price synchronization and management, see:
-- **[Subscription Price Synchronization & Management](./docs/subscription-price-synchronization.md)**: Complete guide to price synchronization and the enhanced updateSubscription method

@@ -87,16 +87,20 @@ const REGISTRY: ChokePoint[] = [
   {
     file: 'src/services/stripe-subscription.service.ts',
     fn: 'handleSubscriptionPaymentCreateNewOrder',
-    what: 'Recurring cycles: clones a cart from the original order and orders against the new invoice.',
+    what: 'Recurring cycles: rebuilds a cart from what the invoice billed and orders against it.',
     guard:
-      'No amount guard, DELIBERATELY — see ADR-017 point 4, which exempts recurring cycles and gives ' +
-      'the reason: the cart is cloned from the original order and its total diverges from the ' +
-      'recurring invoice by design (a $225 cloned cart against a $75 invoice), so the comparison the ' +
-      'other two paths make would break normal operation on any multi-quantity or mixed cart. The ' +
-      'exemption is a decision that was taken, not an omission. Residual this registry does add: the ' +
-      'cart is re-read into `latestCart` immediately before the order is created, and nothing binds ' +
-      'that read to the order, so a concurrent write inside that window is undetected. Much narrower ' +
-      'than the reported defect — the cart is connector-built rather than shopper-held — and open.',
+      'No amount guard, DELIBERATELY — ADR-017 point 4 exempts recurring cycles, and ADR-032 (SB3-292) ' +
+      'makes the goods exactly what Stripe billed instead (its reading of AC-3): the cart carries one line, ' +
+      "the variant, quantity and unit amount of the invoice line billing a period, from that line's Price, " +
+      "never the previous order's lines or their shopper-writable subscription tag; an invoice billing no " +
+      'period (proration only) mints no order. A value difference with invoice.total (CT discount, ' +
+      'tax-on-top) is logged as RENEWAL_TOTAL_DIVERGENCE, never refused. It is frozen before the payment is recorded (a frozen cart ' +
+      'refuses any price-affecting edit, and a shopper cannot unfreeze it through My Carts) and checked ' +
+      'to hold exactly that line (gift lines allowed) with no shipping method or discount code, or ' +
+      'rebuilt; after three attempts nothing is recorded. After the payment the cart is read again, ' +
+      'checked again (still Frozen, same line) and the order is pinned to the version of that read, ' +
+      'never a computed one, so a later write is refused with a 409. Residual: a refusal there leaves a ' +
+      'payment without an order (KI-063, SB3-309).',
   },
 ];
 

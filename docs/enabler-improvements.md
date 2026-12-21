@@ -78,6 +78,10 @@ The enabler now supports a `stripeConfig` option in its constructor, allowing fr
    - `stripeConfig.elements.collectBillingAddress` overrides `STRIPE_COLLECT_BILLING_ADDRESS`
    - `stripeConfig.paymentIntent.paymentMethodOptions` merges with backend defaults (frontend takes priority)
 
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
+
 #### Benefits
 
 - **Flexibility**: Frontend applications can customize Stripe UI and payment behavior dynamically
@@ -147,6 +151,10 @@ The payment service now includes improved shipping address handling with conditi
    - Frontend `stripeConfig.paymentIntent.paymentMethodOptions` (from Enabler initialization)
    - Request body `paymentMethodOptions` (from POST /payments endpoint)
 
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
+
 3. **Re-enabled Shipping Integration**: Shipping address integration has been re-enabled with proper validation
 
 ### POST /payments Endpoint with Dynamic Payment Method Options
@@ -174,6 +182,10 @@ A new `POST /payments` endpoint has been added to support dynamic payment method
    - Backend defaults (lowest priority)
    - `stripeConfig.paymentIntent.paymentMethodOptions` from Enabler initialization
    - Request body `paymentMethodOptions` (highest priority)
+
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
 
 3. **Backward Compatibility**: The existing `GET /payments` endpoint remains available and uses backend configurations or `stripeConfig` from Enabler initialization
 
@@ -272,6 +284,10 @@ private mergePaymentMethodOptions(
 }
 ```
 
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
+
 #### File: `processor/src/routes/stripe-payment.route.ts`
 
 **New POST /payments Endpoint**
@@ -303,6 +319,10 @@ No new environment variables are required. The improvements use existing configu
 - `STRIPE_LAYOUT`: Default layout (can be overridden by `stripeConfig.elements.layout`)
 - `STRIPE_ENABLE_MULTI_OPERATIONS`: Enables multicapture for cards (can be overridden by `stripeConfig.paymentIntent.paymentMethodOptions`)
 
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
+
 ### Frontend Configuration Override
 
 The `stripeConfig` option in the Enabler allows frontend applications to override backend environment variables:
@@ -314,6 +334,10 @@ The `stripeConfig` option in the Enabler allows frontend applications to overrid
 | `STRIPE_COLLECT_BILLING_ADDRESS` | `stripeConfig.elements.collectBillingAddress` | Frontend takes priority |
 | Backend payment method defaults | `stripeConfig.paymentIntent.paymentMethodOptions` | Merged (frontend takes priority) |
 | All above | Request body `paymentMethodOptions` (POST /payments) | Highest priority |
+
+> **Superseded (SB3-312, ADR-047):** the processor now applies only `pix.expires_after_seconds` and
+> `boleto.expires_after_days` from the request; every other option is removed with a warning, and the
+> backend's defaults are never replaced.
 
 ### Behavior Changes
 

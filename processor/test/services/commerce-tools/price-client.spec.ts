@@ -119,6 +119,24 @@ describe('Price Client', () => {
       });
     });
 
+    it('returns the commercetools id of the price it read, which price sync stamps on the Stripe price', async () => {
+      const mockProduct = {
+        masterData: {
+          current: {
+            masterVariant: {
+              prices: [{ id: 'ct-price-1', value: { centAmount: 1000, currencyCode: 'USD', fractionDigits: 2 } }],
+            },
+          },
+        },
+      };
+
+      jest.spyOn(PriceClient, 'getProductById').mockResolvedValue(mockProduct as any);
+
+      const result = await PriceClient.getProductMasterPrice('test-product-id');
+
+      expect(result).toStrictEqual({ centAmount: 1000, currencyCode: 'USD', fractionDigits: 2, priceId: 'ct-price-1' });
+    });
+
     it('should return undefined when no product found', async () => {
       jest.spyOn(PriceClient, 'getProductById').mockResolvedValue(undefined);
 

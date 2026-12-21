@@ -16,7 +16,7 @@ const setupIntent = await stripe.setupIntents.create({
 ```
 
 The metadata is `getPaymentMetadata(cart)` (set in `createStripeSetupIntent`;
-keys built at `processor/src/services/ct-payment-creation.service.ts:156-158`, names in
+keys built at `processor/src/services/ct-payment-creation.service.ts:200-202`, names in
 `processor/src/constants.ts:1-5`).
 
 The `client_secret` is passed to the frontend's Payment Element to collect the payment method.
@@ -38,10 +38,10 @@ await stripe.subscriptions.create({
 
 At create, the metadata is `sealCartTotal(cart, getPaymentMetadata(cart))`
 (`createSubscription`, `createSubscriptionFromSetupIntent`, and `updateSubscriptionMetadata`) — the cart keys of
-`processor/src/services/ct-payment-creation.service.ts:156-158` plus the sealed cart total. Keys are added to the
+`processor/src/services/ct-payment-creation.service.ts:200-202` plus the sealed cart total. Keys are added to the
 subscription afterwards: `ct_payment_id` once the CT payment exists
-(`processor/src/services/ct-payment-creation.service.ts:134-140`), and `ct_order_id` once the order is created
-(`processor/src/services/stripe-payment.service.ts:2087-2092`).
+(`processor/src/services/ct-payment-creation.service.ts:171-185`), and `ct_order_id` once the order is created
+(`processor/src/services/stripe-payment.service.ts:2979-2990`).
 
 ### Key subscription statuses
 
@@ -63,9 +63,6 @@ subscription afterwards: `ct_payment_id` once the CT payment exists
 | `customer.subscription.deleted` | Registered and handled. Terminal cancellation unfreezes the subscription's cart, resolved via `ct_payment_id` metadata. No payment or order change |
 | `charge.succeeded` | Registered, but **dropped** when it originates from a subscription invoice (`isFromSubscriptionInvoice()`) — `invoice.paid` is the single source of truth for recurring payments |
 | `payment_intent.payment_failed` | On a subscription invoice that had **already** settled, this is an ACH late return: flags the CT payment with `paymentStatus.interfaceCode='ach_late_return'`. No transaction or order change |
-
-> A commercetools write that fails with a transient error inside `invoice.paid` / `invoice.payment_failed`
-> is rethrown so Stripe redelivers.
 
 ## Subscription Product Attribute Mapping
 

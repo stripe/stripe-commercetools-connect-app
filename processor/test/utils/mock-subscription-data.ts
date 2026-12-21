@@ -292,6 +292,11 @@ export const mockEvent__invoice_paid__Expanded_noPaymnet_intent__amount_paid: St
             quantity: 1,
             subscription: 'sub_1RO4tTI1uSMp8YbXzQXAbemN',
             subscription_item: 'si_SIgFOrd5kz7qmA',
+            // The current API's shape of the same reference (the connector reads this one).
+            parent: {
+              type: 'subscription_item_details',
+              subscription_item_details: { subscription_item: 'si_SIgFOrd5kz7qmA', proration: false },
+            },
             tax_amounts: [],
             tax_rates: [],
             type: 'subscription',
@@ -798,6 +803,11 @@ export const mockEvent__invoice_paid__Expanded_Paymnet_intent__amount_paid: Stri
             quantity: 1,
             subscription: 'sub_1RO4tTI1uSMp8YbXzQXAbemN',
             subscription_item: 'si_SIgFOrd5kz7qmA',
+            // The current API's shape of the same reference (the connector reads this one).
+            parent: {
+              type: 'subscription_item_details',
+              subscription_item_details: { subscription_item: 'si_SIgFOrd5kz7qmA', proration: false },
+            },
             tax_amounts: [],
             tax_rates: [],
             type: 'subscription',
@@ -1949,6 +1959,7 @@ export const mockInvoiceExpanded__simple = {
     subscription_details: {
       subscription: {
         id: 'sub_123',
+        items: { data: [{ id: 'si_123', quantity: 1, price: { id: 'price_123', metadata: {} } }] },
         metadata: {
           ct_payment_id: 'ct_payment_123',
         },
@@ -1957,6 +1968,10 @@ export const mockInvoiceExpanded__simple = {
         cart_id: 'cart_123',
       },
     },
+  },
+  // The period this invoice billed for the subscription's product item.
+  lines: {
+    data: [{ quantity: 1, parent: { subscription_item_details: { subscription_item: 'si_123', proration: false } } }],
   },
   payment_intent: {
     id: 'pi_123',

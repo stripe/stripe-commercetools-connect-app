@@ -29,7 +29,7 @@ Stripe.js renders none).
    `onError`.
 4. The storefront narrows that error on `next_action.type` and shows the funding reference, the
    outstanding amount and the financial addresses. Stripe also emails the same instructions to the
-   customer, so the reference is never only on screen. — sample site `PendingPage.tsx`
+   customer, so the reference is never only on screen.
 5. Stripe emits `payment_intent.requires_action`. The processor routes it to this flow **only** when
    `isBankTransferNextAction()` passes, and writes one `Authorization/Pending` for the full
    `pi.amount` — never `amount_received`, which is `0` until the wire lands. It also freezes the cart
@@ -50,7 +50,7 @@ Stripe.js renders none).
 | Condition | Behavior | File |
 | --- | --- | --- |
 | Card 3DS or Boleto emits `requires_action` | Log-only, no CT write. The narrow `next_action.type` predicate is what separates them | `processor/src/routes/stripe-payment.route.ts` |
-| ACH micro-deposits emit `requires_action` | A second predicate, `isMicrodepositNextAction()` (`verify_with_microdeposits`), routes the event through `processStripeEvent()` and freezes the cart; the converter writes an `Authorization/Pending` for `pi.amount`, the same as bank transfer | `processor/src/routes/stripe-payment.route.ts:202-213`, `processor/src/services/converters/stripeEventConverter.ts` |
+| ACH micro-deposits emit `requires_action` | A second predicate, `isMicrodepositNextAction()` (`verify_with_microdeposits`), routes the event through `processStripeEvent()` and freezes the cart; the converter writes an `Authorization/Pending` for `pi.amount`, the same as bank transfer | `processor/src/routes/stripe-payment.route.ts:215-226`, `processor/src/services/converters/stripeEventConverter.ts` |
 | Crypto emits `requires_action` with `redirect_to_url` | Log-only. A third method beyond 3DS and Boleto | `processor/src/routes/stripe-payment.route.ts` |
 | Event originates from a subscription invoice | Log-only — subscriptions are out of scope for bank transfers (`customer_balance` supports neither SetupIntents nor `setup_future_usage`) | `processor/src/routes/stripe-payment.route.ts` |
 | CT write fails on `requires_action` | Re-thrown so Stripe retries | `processor/src/services/stripe-payment.service.ts` |
@@ -61,15 +61,30 @@ Stripe.js renders none).
 
 ## Notes
 
-- **The interface interaction is redacted before persistence.** A bank transfer instructions payload
-  carries the merchant's virtual account — full IBAN, sort code, routing number — plus
-  `hosted_instructions_url` and a live `client_secret`. All are stripped; `reference` and
-  `amount_remaining` are kept, which is what support needs. Other flows keep a byte-identical
-  interaction.
+- **On an endpoint you manage by hand (`STRIPE_WEBHOOK_ID` unset), registering the events in
+  `WEBHOOK_ENABLED_EVENTS` does not register them there.** Post-deploy only warns, naming the refund events; check
+  that its `enabled_events` contains `payment_intent.partially_funded` and
+  `customer_cash_balance_transaction.created` too. With `STRIPE_WEBHOOK_ID` set, `ensureDefaultWebhookEndpoint` adds
+  any missing event on every deploy and fails the deploy when it cannot, or when the endpoint is disabled.
 - **Currency variants.** `eu_bank_transfer` additionally requires a `country`, which accepts only DE,
   FR, IE or NL. The mapper (`processor/src/mappers/bank-transfer-mapper.ts`) runs on EUR carts only,
-  fed from the merchant's trusted rule (`euBankTransferCountry`, `stripe-payment.service.ts:567`). A
+  fed from the merchant's trusted rule (`euBankTransferCountry`, `stripe-payment.service.ts:999`). A
   `customer_balance` option sent by the browser on `POST /payments` is discarded, never merged
-  (`stripe-payment.service.ts:918-934`), so a shopper cannot choose the account the funds are wired to.
+  (`stripe-payment.service.ts:1535-1551`), so a shopper cannot choose the account the funds are wired to.
 - **`amount_remaining` is invisible in commercetools.** It lives only on the PaymentIntent and in
   Stripe's hosted instructions.
+- **Why `partially_funded` writes no transaction:** a partial `Charge/Success` books revenue that is not
+  on the platform balance, since the funds sit in the customer's cash balance; and `Charge/Pending`
+  already means something else on the subscription path. —
+  `processor/src/services/converters/stripeEventConverter.ts:171-177`
+- **The cash-balance alert is built field by field:** the raw `customer_cash_balance_transaction` event
+  carries `sender_name`, `iban_last4`, `account_number_last4` and `sort_code`, so neither the event nor
+  `event.data.object` is ever logged. Neither alertable type carries a PaymentIntent (`funding_reversed`
+  has no sub-object), so the log carries the cash-balance transaction id and linked transaction instead. —
+  `processor/src/routes/stripe-payment.route.ts`
+- **With multi-account mode on:** the PaymentIntent is created and confirmed on the cart's Stripe
+  account. `euBankTransferCountry` and `captureMethod` come from the `rules` document, not from
+  `STRIPE_PAYMENT_BEHAVIOR_RULES` (`stripe-payment.service.ts:959`, `:999`). Settlement events arriving at
+  a credential set's endpoint pass the account check before any write. A bank-transfer event runs two
+  checked handlers, so a mismatch logs two `[STRIPE_ACCOUNT_MISMATCH]` lines, and the cart freeze freezes
+  the cart of the checked Payment.

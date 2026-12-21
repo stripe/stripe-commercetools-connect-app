@@ -532,6 +532,257 @@ describe('config', () => {
     });
   });
 
+  describe('multi-account switch and master key', () => {
+    // Both are read at module load, so each case re-requires the module (jest.resetModules in beforeEach).
+    const keyOf = (byte: number): string => Buffer.alloc(32, byte).toString('base64');
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const load = () => require('../../src/config/config').getConfig();
+    // The keys are read only through the accessor: they are not on the config object.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const masterKeys = () => require('../../src/config/config').getCredentialsMasterKeys();
+    const startupError = (): string => {
+      try {
+        load();
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return 'no error';
+    };
+
+    test('is off by default and reads no master key, even a malformed one', () => {
+      delete process.env.STRIPE_MULTI_ACCOUNT_ENABLED;
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = 'not-a-key';
+      const config = load();
+      expect(config.multiAccountEnabled).toBe(false);
+      expect(config).not.toHaveProperty('credentialsMasterKeys');
+    });
+
+    test('the accessor throws with the switch off, when nothing may read the credential store', () => {
+      delete process.env.STRIPE_MULTI_ACCOUNT_ENABLED;
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v1:${keyOf(1)}`;
+      expect(() => masterKeys()).toThrow('Multi-account mode is off');
+    });
+
+    test('with the switch on, the keys are not on the config object and never reach its JSON or inspect output', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v2:${keyOf(2)},v1:${keyOf(1)}`;
+      const config = load();
+      expect(config).not.toHaveProperty('credentialsMasterKeys');
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { inspect } = require('util');
+      for (const output of [JSON.stringify(config), inspect(config, { depth: null })]) {
+        expect(output).not.toContain(keyOf(1));
+        expect(output).not.toContain(keyOf(2));
+      }
+      expect(masterKeys()).toHaveLength(2);
+    });
+
+    test('only the credential store imports the accessor', () => {
+      // The raw key bytes must reach one place. A new import elsewhere is a decision to review, not a refactor.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const path = require('path');
+      const srcRoot = path.join(__dirname, '../../src');
+      const allowed = path.join(srcRoot, 'services/credentials') + path.sep;
+      const definedIn = path.join(srcRoot, 'config/config.ts');
+      const walk = (dir: string): string[] =>
+        fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry: { name: string; isDirectory: () => boolean }) => {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) return walk(full);
+          return full.endsWith('.ts') ? [full] : [];
+        });
+      const readers = walk(srcRoot).filter(
+        (file) => file !== definedIn && fs.readFileSync(file, 'utf8').includes('getCredentialsMasterKeys'),
+      );
+      expect(readers.length).toBeGreaterThan(0);
+      expect(readers.filter((file) => !file.startsWith(allowed))).toEqual([]);
+    });
+
+    test.each(['', '   ', 'false'])('reads %j as off', (value) => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = value;
+      expect(load().multiAccountEnabled).toBe(false);
+    });
+
+    test.each(['TRUE', 'yes', '1'])('aborts startup on %j instead of guessing', (value) => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = value;
+      expect(startupError()).toContain("STRIPE_MULTI_ACCOUNT_ENABLED must be 'true' or 'false'");
+    });
+
+    test('aborts startup when on and the master key is missing', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      delete process.env.STRIPE_CREDENTIALS_MASTER_KEY;
+      expect(startupError()).toContain('STRIPE_CREDENTIALS_MASTER_KEY is not set');
+    });
+
+    test.each([
+      ['a key of 16 bytes', `v1:${Buffer.alloc(16, 1).toString('base64')}`, Buffer.alloc(16, 1).toString('base64')],
+      ['no version', keyOf(1), keyOf(1)],
+      ['a version not of the form v<n>', `k1:${keyOf(1)}`, keyOf(1)],
+      ['characters outside base64', `v1:!${keyOf(1)}`, keyOf(1)],
+      ['an extra colon', `v1:${keyOf(1)}:x`, keyOf(1)],
+      ['an empty entry', `v1:${keyOf(1)},`, keyOf(1)],
+    ])('aborts startup on %s, without echoing the key', (_, value, secret) => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = value;
+      const message = startupError();
+      expect(message).toContain('must be v<number>:<base64 of 32 bytes>');
+      expect(message).not.toContain(secret);
+    });
+
+    test('aborts startup when one key version is listed twice', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v1:${keyOf(1)},v1:${keyOf(2)}`;
+      expect(startupError()).toContain('lists the same key version twice');
+    });
+
+    test('names the position of the malformed entry, not only the first', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v2:${keyOf(2)},v1:!${keyOf(1)}`;
+      const message = startupError();
+      expect(message).toContain('entry 2 must be v<number>:<base64 of 32 bytes>');
+      expect(message).not.toContain(keyOf(1));
+      expect(message).not.toContain(keyOf(2));
+    });
+
+    test('accepts spaces around the version and the key', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v2: ${keyOf(2)}, v1 : ${keyOf(1)} `;
+      expect(masterKeys()).toEqual([
+        { kid: 'v2', key: Buffer.alloc(32, 2) },
+        { kid: 'v1', key: Buffer.alloc(32, 1) },
+      ]);
+    });
+
+    test('parses one key, and a rotation pair with the new key first', () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v1:${keyOf(1)}`;
+      expect(masterKeys()).toEqual([{ kid: 'v1', key: Buffer.alloc(32, 1) }]);
+
+      jest.resetModules();
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = ` v2:${keyOf(2)} , v1:${keyOf(1)} `;
+      const config = load();
+      expect(config.multiAccountEnabled).toBe(true);
+      expect(masterKeys()).toEqual([
+        { kid: 'v2', key: Buffer.alloc(32, 2) },
+        { kid: 'v1', key: Buffer.alloc(32, 1) },
+      ]);
+    });
+  });
+
+  // SB3-208 (ADR-029): with the switch on, per-store rules live only in the rules document.
+  describe('STRIPE_PAYMENT_BEHAVIOR_RULES with multi-account mode on', () => {
+    const switchOn = () => {
+      process.env.STRIPE_MULTI_ACCOUNT_ENABLED = 'true';
+      process.env.STRIPE_CREDENTIALS_MASTER_KEY = `v1:${Buffer.alloc(32, 1).toString('base64')}`;
+    };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const load = () => require('../../src/config/config').getConfig();
+    const ignoredLines = () =>
+      consoleError.mock.calls.filter(([message]) => String(message).includes('STRIPE_PAYMENT_BEHAVIOR_RULES'));
+
+    test('a set variable is reported once as ignored, and read as undefined', () => {
+      switchOn();
+      process.env.STRIPE_PAYMENT_BEHAVIOR_RULES = '{"MX":{"captureMethod":"manual"}}';
+
+      expect(load().stripePaymentBehaviorRules).toBeUndefined();
+      expect(ignoredLines()).toEqual([[expect.stringContaining('is ignored')]]);
+    });
+
+    test('malformed JSON in the ignored variable does not abort startup', () => {
+      switchOn();
+      process.env.STRIPE_PAYMENT_BEHAVIOR_RULES = '{"DE":{"captureMethod":"manual"}';
+
+      expect(load().stripePaymentBehaviorRules).toBeUndefined();
+      expect(ignoredLines()).toEqual([[expect.stringContaining('is ignored')]]);
+    });
+
+    test('an unset variable reports nothing', () => {
+      switchOn();
+      delete process.env.STRIPE_PAYMENT_BEHAVIOR_RULES;
+
+      expect(load().stripePaymentBehaviorRules).toBeUndefined();
+      expect(ignoredLines()).toEqual([]);
+    });
+
+    test('with the switch off the variable is parsed as before, and nothing is reported', () => {
+      delete process.env.STRIPE_MULTI_ACCOUNT_ENABLED;
+      process.env.STRIPE_PAYMENT_BEHAVIOR_RULES = '{"MX":{"captureMethod":"manual"}}';
+
+      expect(load().stripePaymentBehaviorRules).toEqual({ MX: { captureMethod: 'manual' } });
+      expect(ignoredLines()).toEqual([]);
+    });
+  });
+
+  describe('validateBehaviorRule with a source other than the environment', () => {
+    // The rules document of multi-account mode reuses the validator; its messages go to its own reporter.
+    const source = (report: (message: string) => void) => ({
+      prefix: 'stripe-connector/rules.stores["store-de"]',
+      report,
+      tag: '[TAG]',
+      continues: 'The rest is used.',
+    });
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const validate = () => require('../../src/config/config').validateBehaviorRule;
+
+    test('reports a dropped value, an unknown field and an inactive field through the source', () => {
+      const messages: string[] = [];
+      const rule = validate()(
+        source((m) => messages.push(m)),
+        {
+          captureMethod: 'Manual',
+          typo: true,
+          collectBillingAddress: 'auto',
+          flowType: 'deferred',
+        },
+      );
+      expect(rule).toEqual({ flowType: 'deferred' });
+      expect(messages).toEqual([
+        expect.stringMatching(
+          /^\[TAG\] stripe-connector\/rules\.stores\["store-de"\]\.captureMethod .*The rest is used\.$/,
+        ),
+        expect.stringMatching(
+          /^\[TAG\] stripe-connector\/rules\.stores\["store-de"\] has unknown field 'typo'\..*The rest is used\.$/,
+        ),
+        expect.stringMatching(
+          /^\[TAG\] stripe-connector\/rules\.stores\["store-de"\]\.collectBillingAddress has no effect/,
+        ),
+      ]);
+      expect(consoleError).not.toHaveBeenCalled();
+    });
+
+    test('reports the pi_first and mandate conflict through the source', () => {
+      const messages: string[] = [];
+      const rule = validate()(
+        source((m) => messages.push(m)),
+        { flowType: 'pi_first', setupFutureUsage: 'off_session' },
+      );
+      expect(rule).toEqual({ flowType: 'pi_first' });
+      expect(messages).toEqual([
+        expect.stringMatching(/^\[TAG\] .*Ignoring setupFutureUsage for this rule\. The rest is used\.$/),
+      ]);
+    });
+
+    test('the environment messages keep their exact text', () => {
+      process.env.STRIPE_PAYMENT_BEHAVIOR_RULES =
+        '{"MX":{"captureMethod":"Manual","nope":1,"collectBillingAddress":"auto"},"DE":{"flowType":"pi_first","setupFutureUsage":"on_session"}}';
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../src/config/config');
+      expect(consoleError.mock.calls.map(([message]) => message)).toEqual([
+        '[config] STRIPE_PAYMENT_BEHAVIOR_RULES["MX"].captureMethod must be one of automatic, automatic_async, manual (case-sensitive). ' +
+          'Got: "Manual". Ignoring this field — it falls back to the default. Startup continues.',
+        `[config] STRIPE_PAYMENT_BEHAVIOR_RULES["MX"] has unknown field 'nope'. Supported: flowType, captureMethod, ` +
+          'setupFutureUsage, euBankTransferCountry. Accepted but ignored here: collectBillingAddress. ' +
+          'Ignoring this field. Startup continues.',
+        '[config] STRIPE_PAYMENT_BEHAVIOR_RULES["MX"].collectBillingAddress has no effect as a per-rule override in this ' +
+          'connector and is ignored. The field itself IS supported here, globally — set STRIPE_COLLECT_BILLING_ADDRESS instead.',
+        `[config] STRIPE_PAYMENT_BEHAVIOR_RULES["DE"] sets both flowType 'pi_first' and setupFutureUsage 'on_session'. ` +
+          'pi_first always discards setup_future_usage from the PaymentIntent, so this mandate would never take effect. ' +
+          'Ignoring setupFutureUsage for this rule. Startup continues.',
+      ]);
+    });
+  });
+
   describe('getConfig function', () => {
     test('should return the same config object on multiple calls', () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
